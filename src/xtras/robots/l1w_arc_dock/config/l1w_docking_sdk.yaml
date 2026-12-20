@@ -34,7 +34,10 @@ docking_node:
       lateral_tolerance: 0.03
       yaw_tolerance_deg: 3.0
     hooks:
-      sit: [/l1w/sit_down]
+      # On the L1W the SDK 'sit_down' is a crawl pose; the real sit is motor stop (emergency_stop,
+      # motors relaxed), as ARC does on the dock (ctrl_mode 0x0): the body settles onto the dock
+      # contacts. Accepted without control right; stand_up gets up again.
+      sit: [/l1w/emergency_stop]
       charge: [/l1w/dock_power/on]  # arc_state 6 -> dock CONTACT, 7 -> dock CHARGING
       stop_charge: [/l1w/dock_power/off]
       stand: [/l1w/stand_up]
