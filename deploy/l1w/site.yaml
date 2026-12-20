@@ -88,6 +88,9 @@ obstacle_avoidance_node:
   ros__parameters:
     shared:
       emergency_cone_deg: 40.0
+      body_margin: 0.10 # 0.15 + min_gap 20 deg wanted gaps of 1.16 m for a 0.56 m body
+    vfh:
+      min_gap_width_deg: 10.0
 
 apriltag:
   ros__parameters:
@@ -137,7 +140,7 @@ lidar_sector_node:
   ros__parameters:
     front:
       fov_deg: 180.0
-      num_sectors: 32
+      num_sectors: 33 # odd: a sector straight ahead (32 had none: VFH saw gaps < 1.16 m as closed)
     safety:
       num_sectors: 144
     filter:
