@@ -7,6 +7,7 @@ fastlio_mapping_node:
 
 teleop_udp_node:
   ros__parameters:
+    docking_ns: l1w/docking  # arc_dock_node (vendor ARC docking)
     token: "change-me" # the same in the handheld
     robot_commands: [stand_up, sit_down, emergency_stop, sdk_control_right]
 
@@ -72,6 +73,7 @@ anomaly_detector_node:
 
 fleet_uplink_node:
   ros__parameters:
+    docking_ns: l1w/docking
     robot_id: genisom-l1w-01
 
 localization_node:

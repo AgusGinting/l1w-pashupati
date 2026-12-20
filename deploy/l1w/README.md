@@ -39,5 +39,29 @@ sudo systemctl start pashupati
 - `PEOPLE` and `INSPECTION` are off until `scripts/setup.sh install people_model ollama`.
 - The user `robot` needs numpy 1.x (`pip3 install --user numpy==1.21.6`): the system's numpy 2.2.6
   in `/usr/local` breaks the apt OpenCV.
-- `ROBOT_PRESTART` stops the vendor's `driver-livox` and `forward`. The vendor's ARC docking needs
-  them: stop Pashupati (`sudo systemctl stop pashupati`) while it runs.
+- `ROBOT_PRESTART` stops the vendor's `driver-livox` and `forward`: Pashupati runs its own Livox
+  driver.
+
+## Docking and charging
+
+The vendor's ARC (`arc_state_machine`, `charging_alignment_server` under `robot_alg_manager`) docks
+the robot, and `arc_platform` on the motion computer charges it. Pashupati only commands it:
+
+- `ROBOT_DRIVER=l1w_arc_dock/l1w.launch.py` starts `l1w_bringup` with `arc_dock_node`
+  ([l1w_arc_dock](../../src/xtras/robots/l1w_arc_dock)) in the driver namespace, so the docking
+  services are `/l1w/docking/dock|undock|stop` and the status `/l1w/docking/status`.
+- `docking_ns: l1w/docking` points the handheld (`dock_start`, `dock_stop`, `state.docking`) and
+  NETRA there. Dharma's own `docking_node` (`/docking/*`) still runs and nothing calls it.
+- `arc_bridge` talks to the vendor's `/arc/*` topics (zenoh, domain 24) and serves
+  `arc_dock_node` on UDP `127.0.0.1:47220`. It runs from its own unit, so restarting Pashupati
+  never cuts a dock or a charge:
+
+  ```bash
+  sudo cp install/l1w_arc_dock/share/l1w_arc_dock/systemd/l1w-arc-bridge.service /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable --now l1w-arc-bridge
+  echo -n '{"cmd":"status","seq":1}' | nc -u -w1 127.0.0.1 47220
+  ```
+
+- While docking holds the robot (going, aligning, program, docked, undocking) the handheld's stick
+  is zero and `nav_start`, `nav_resume` and `stand_up` are refused: undock first.
+- `l1w_driver` does not take the control right from roamer (the vendor's docking mode).
