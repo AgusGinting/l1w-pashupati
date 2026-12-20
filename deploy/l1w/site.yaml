@@ -28,13 +28,15 @@ health_monitor_node:
   ros__parameters:
     nodes:
       expected: [/l1w/l1w_driver_node]
+    system:
+      max_load_per_cpu: 3.0 # ~2 per CPU is normal here with 45 % idle: many ROS threads wake together
     sensors:
       # stack.yaml's list without the RealSense (not fitted on this L1W); the RTSP camera instead
       topics:
         - /livox/lidar:5.0
         - /Odometry:8.0
         - /perception/sector_scan:5.0
-        - /front_camera/camera_info:5.0:0
+        - /front_camera/camera_info:3.0:0 # ~4 fps arrive at max_fps 5 (jittered frames dropped)
         - /{robot_ns}/odom:10.0
 
 rtsp_camera:
