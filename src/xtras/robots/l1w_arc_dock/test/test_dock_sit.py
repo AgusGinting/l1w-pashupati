@@ -78,3 +78,40 @@ def test_remote_outside_flip_disarms():
     dog.flipping = False
     DockSupportNode.on_diag(dog, diag(function_mode='remote'))   # someone else's REMOTE
     assert not dog.soft_armed
+
+
+class StandDog:
+    """The dog refuses stand_up until `accepts_at`, then reports 'move' at the next sample."""
+
+    def __init__(self, accepts_at, stop_ago=0.0):
+        now = time.monotonic()
+        self.stand_cli, self.accepts_at, self.asks = 'stand', now + accepts_at, 0
+        self.sit_deadline, self.stand_after, self.stop_t = 8.0, 1.0, now - stop_ago
+        self.control_mode, self.control_mode_t = 'emergency_stop', now
+        self.get_logger = lambda: NS(info=print, error=print)
+
+    def trigger(self, cli, timeout=3.0):
+        self.asks += 1
+        now = time.monotonic()
+        self.control_mode = 'move' if now >= self.accepts_at else 'emergency_stop'
+        self.control_mode_t = now + 0.6                    # next 1 Hz diagnostics sample
+        return True, 'sent'
+
+
+def test_stand_waits_after_stop_then_retries():
+    from l1w_arc_dock.dock_support_node import DockSupportNode
+    dog = StandDog(accepts_at=1.5)                      # refuses right after the motor stop
+    t0 = time.monotonic()
+    res = DockSupportNode.srv_stand(dog, None, NS(success=None, message=''))
+    assert res.success and dog.control_mode == 'move'
+    assert time.monotonic() - t0 >= 1.0                 # waited stand_after first
+    assert dog.asks == 2                                # first refused, second stood
+
+
+def test_stand_gives_up_within_deadline():
+    from l1w_arc_dock.dock_support_node import DockSupportNode
+    dog = StandDog(accepts_at=99, stop_ago=99)          # long after the stop: no wait
+    t0 = time.monotonic()
+    res = DockSupportNode.srv_stand(dog, None, NS(success=None, message=''))
+    assert not res.success and dog.asks >= 2
+    assert time.monotonic() - t0 < dog.sit_deadline + 0.5

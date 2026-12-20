@@ -19,7 +19,7 @@ docking_node:
     goal:
       # measured 2026-12-21 (~/dock_poses on the Jetson): standing pre-sit 0.684 m, seated on
       # the contacts 0.715 m; motor stop drops the body ~3 cm away from the tag.
-      distance: 0.760         # user choice 06:40 (best seat 0.735; prompt soft sit lands ~4.5 cm short: 0.725 -> 0.680)
+      distance: 0.745         # 07:08 goal 0.76 sat ~0.750 (taper on), user: too far back; target seat 0.735
       lateral_offset: 0.0           # measured +0.004 standing, -0.000 seated
       yaw_offset_deg: -1.0          # seated -0.94 deg (standing reads sway +-2.7 deg)
       direction: forward
@@ -44,7 +44,7 @@ docking_node:
       sit: [/l1w/dock_sit]
       charge: [/l1w/dock_power/on]  # arc_state 6 -> dock CONTACT, 7 -> dock CHARGING
       stop_charge: [/l1w/dock_power/off]
-      stand: [/l1w/stand_up]
+      stand: [/l1w/dock_stand]      # waits until the dog accepts stand_up after the motor stop (07:08:42)
       timeout_sec: 30.0             # dock_power/on waits up to 25 s for contact + power
     charge:
       # 0: DOCKED at once, message follows the battery live ("docked: battery not charging" ->

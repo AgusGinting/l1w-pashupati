@@ -21,7 +21,7 @@ docking_node:
       max_range: 3.5 # the robot backs off past 2.5 m between attempts
       timeout_sec: 0.5
     goal:
-      distance: 0.760 # a prompt soft sit lands ~4.5 cm in (0.725 sat 0.680, 06:25); user's choice
+      distance: 0.745 # 0.76 sat ~0.750 with the taper (07:08); target seat 0.735
       lateral_offset: 0.0
       yaw_offset_deg: -1.0 # measured seated -0.94 deg
       direction: forward
@@ -43,7 +43,7 @@ docking_node:
       sit: [/l1w/dock_sit] # motor stop once the robot is still (dog_task only lowers softly then); sit_down is only the crawl pose
       charge: [/l1w/dock_power/on]
       stop_charge: [/l1w/dock_power/off]
-      stand: [/l1w/stand_up]
+      stand: [/l1w/dock_stand] # waits until the dog accepts stand_up after the motor stop (~10 s), then checks it stands
       timeout_sec: 30.0
     charge:
       confirm_timeout_sec: 0.0 # DOCKED at once: a hot battery (>45 C) refuses current, the robot stays seated to cool

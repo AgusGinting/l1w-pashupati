@@ -40,6 +40,7 @@ S = DockingStatus
 # a stand-up from passive (emergency_stop) loses it (04:40 soft after crawl/stand; 05:23 dropped).
 # What a standing dog reports is not certain (stand_up/move/null), so 'not passive' counts as up.
 PASSIVE_CM = ('emergency_stop',)
+UP_CM = ('move', 'balance_stand')   # stood up and holding (standing reports 'move')
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
 PERCEPTION_RESEND_S = 2.0  # while on: a restarted bridge picks perception up again
@@ -135,7 +136,9 @@ class DockSupportNode(Node):
         self.last_motion_t = time.monotonic()
         self.odom_seen = False
         self.function_mode, self.function_mode_t = None, 0.0
-        self.control_mode = None
+        self.control_mode, self.control_mode_t = None, 0.0
+        self.stand_after = float(p('stand_after_stop', 10.5).value)  # dog refuses stand before
+        self.stop_t = -1e9            # last motor stop sent by dock_sit (monotonic)
         self.soft_armed = False       # unknown at start: flip before the first sit
         self.preflip = None
         self.flipping = False
@@ -175,6 +178,8 @@ class DockSupportNode(Node):
                                              callback_group=cb)
         self.sdk_cli = self.create_client(Trigger, f'{robot_ns}/control_right', callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_sit', self.srv_sit, callback_group=cb)
+        self.stand_cli = self.create_client(Trigger, f'{robot_ns}/stand_up', callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/dock_stand', self.srv_stand, callback_group=cb)
         self.create_timer(1.0 / rate, self.tick, callback_group=cb)
         self.get_logger().info(
             f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
@@ -314,7 +319,7 @@ class DockSupportNode(Node):
                 elif kv.key == 'control_mode':
                     if self.control_mode in PASSIVE_CM and kv.value not in PASSIVE_CM:
                         self.soft_armed = False   # stood up from passive: soft stop lost
-                    self.control_mode = kv.value
+                    self.control_mode, self.control_mode_t = kv.value, time.monotonic()
 
     def trigger(self, cli, timeout=3.0):
         """Call a Trigger client from a callback thread within `timeout` s; (ok, message)."""
@@ -394,6 +399,8 @@ class DockSupportNode(Node):
             res.success, res.message = False, f'motor stop gagal: {why}'
             self.get_logger().error(f'dock_sit: {res.message}')
             return res
+        if ok:
+            self.stop_t = time.monotonic()
         waited = time.monotonic() - start
         res.success = ok
         res.message = (f'motor stop setelah menunggu {waited:.1f} dtk (diam {self.still_hold:.1f} dtk)'
@@ -404,6 +411,39 @@ class DockSupportNode(Node):
             res.message += f'; pindah REMOTE->SDK gagal ({flip_why}), turun mungkin tidak halus'
         self.get_logger().info(f'dock_sit: {res.message}; peak vx vy wx wy wz over '
                                f'{self.still_hold:.1f} s: {peaks}')
+        return res
+
+    def srv_stand(self, req, res):
+        """Hook 'stand' (undock): stand up once the dog accepts it, verified by diagnostics.
+
+        Right after a motor stop the dog refuses stand_up (07:08:42: 0x0 -> 0x1 -> 0x0, undock
+        FAILED 'held'); it accepts it once passive ~10 s later. Wait for that, then retry."""
+        start = time.monotonic()
+        deadline = start + self.sit_deadline
+        wait = self.stop_t + self.stand_after - start
+        if wait > 0.0:
+            self.get_logger().info(f'dock_stand: tunggu {wait:.1f} dtk setelah motor stop')
+            time.sleep(min(wait, max(0.0, deadline - 4.0 - start)))
+        tries = 0
+        while time.monotonic() < deadline - 0.5:
+            tries += 1
+            asked = time.monotonic()
+            ok, why = self.trigger(self.stand_cli, max(0.5, min(3.0, deadline - asked)))
+            until = min(asked + 4.0, deadline)
+            while ok and time.monotonic() < until:
+                if self.control_mode_t > asked + 0.5 and self.control_mode in UP_CM:
+                    res.success = True
+                    res.message = (f'berdiri ({self.control_mode}) setelah {tries}x stand_up, '
+                                   f'{time.monotonic() - start:.1f} dtk')
+                    self.get_logger().info(f'dock_stand: {res.message}')
+                    return res
+                time.sleep(0.1)
+            if not ok:
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        res.success = False
+        res.message = (f'robot tidak berdiri setelah {tries}x stand_up '
+                       f'(control_mode={self.control_mode})')
+        self.get_logger().error(f'dock_stand: {res.message}')
         return res
 
     def seated_pose_text(self):
