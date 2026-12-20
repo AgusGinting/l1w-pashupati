@@ -1,0 +1,247 @@
+diff --git a/dharma_perception/core/config.py b/dharma_perception/core/config.py
+index 7c6b2cd..73d37d3 100644
+--- a/dharma_perception/core/config.py
++++ b/dharma_perception/core/config.py
+@@ -244,6 +244,37 @@ class DepthConfig:
+     )
+ 
+ 
++@dataclass(frozen=True)
++class IgnoreConfig:
++    """A dock the robot walks onto: its points are no obstacle while its tag is in view."""
++
++    frame: str = param(
++        '', live=False, doc='TF frame of the dock tag (fresh only while docking); empty: off'
++    )
++    normal_axis: str = param(
++        'z', choices=('x', 'y', 'z'), live=False, doc='tag axis along the plate normal'
++    )
++    near: float = param(
++        0.1, min=0.0, max=5.0, unit='m', live=False, doc='box start along the normal from the tag'
++    )
++    far: float = param(
++        1.0, min=0.0, max=5.0, unit='m', live=False, doc='box end along the normal from the tag'
++    )
++    half_width: float = param(
++        0.25, min=0.0, max=5.0, unit='m', live=False, doc='box half width across the normal'
++    )
++    height_max: float = param(
++        0.3, min=0.0, max=3.0, unit='m', live=False, doc='taller points in the box stay obstacles'
++    )
++    max_age_sec: float = param(
++        0.5, min=0.05, max=5.0, unit='s', live=False, doc='an older tag TF: nothing is dropped'
++    )
++
++    def validate(self) -> list[str]:
++        """Return cross-field problems."""
++        return [] if self.near < self.far else ['near must be below far']
++
++
+ @dataclass(frozen=True)
+ class PerceptionConfig:
+     """Everything lidar_sector_node reads besides the robot profile."""
+@@ -255,12 +286,13 @@ class PerceptionConfig:
+     memory: MemoryConfig = nested(MemoryConfig)
+     blind: BlindConfig = nested(BlindConfig)
+     depth: DepthConfig = nested(DepthConfig)
++    ignore: IgnoreConfig = nested(IgnoreConfig)
+     publish_markers: bool = param(True, live=False, doc='perception/obstacles for RViz')
+ 
+     def validate(self) -> list[str]:
+         """Return cross-field problems of every section (build() only calls the top level)."""
+         problems = []
+-        for name in ('front', 'safety', 'filter'):
++        for name in ('front', 'safety', 'filter', 'ignore'):
+             problems += [f'{name}.{p}' for p in getattr(self, name).validate()]
+         return problems
+ 
+diff --git a/dharma_perception/core/filtering.py b/dharma_perception/core/filtering.py
+index 57bfe72..d9af3bb 100644
+--- a/dharma_perception/core/filtering.py
++++ b/dharma_perception/core/filtering.py
+@@ -31,6 +31,33 @@ def self_mask(points: np.ndarray, footprint: Footprint, margin: float) -> np.nda
+     return footprint.contains(points[:, :2], margin)
+ 
+ 
++TAG_AXES = {'x': 0, 'y': 1, 'z': 2}
++
++
++def dock_mask(xy: np.ndarray, height: np.ndarray, tag_in_base: np.ndarray, config) -> np.ndarray:
++    """Return True for obstacle points on the dock the robot walks onto (config: ignore.*).
++
++    The box runs along the tag normal toward the robot, from near to far, half_width either side,
++    up to height_max above the floor: a leg or anything taller in it is still an obstacle.
++    """
++    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
++    height = np.asarray(height, dtype=float).reshape(-1)
++    m = np.asarray(tag_in_base, dtype=float)
++    normal = m[:2, TAG_AXES[config.normal_axis]]
++    length = float(np.hypot(normal[0], normal[1]))
++    if len(xy) == 0 or length < 0.5:  # the normal is not horizontal: not a dock tag in view
++        return np.zeros(len(xy), dtype=bool)
++    normal = normal / length
++    origin = m[:2, 3]
++    if float(normal @ -origin) < 0.0:  # toward the robot, at the base_link origin
++        normal = -normal
++    rel = xy - origin
++    along = rel @ normal
++    across = rel @ np.array([-normal[1], normal[0]])
++    inside = (along >= config.near) & (along <= config.far) & (np.abs(across) <= config.half_width)
++    return inside & (height <= config.height_max)
++
++
+ def ground_offsets(xy: np.ndarray, heights: np.ndarray, cell: float, max_step: float):
+     """Return the local floor height under every point (0 where the floor is not seen)."""
+     xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+diff --git a/dharma_perception/core/pipeline.py b/dharma_perception/core/pipeline.py
+index 228f772..c4e3d91 100644
+--- a/dharma_perception/core/pipeline.py
++++ b/dharma_perception/core/pipeline.py
+@@ -10,7 +10,7 @@ import numpy as np
+ from dharma_perception.core.blindness import check_blind
+ from dharma_perception.core.config import PerceptionConfig
+ from dharma_perception.core.depth import DepthCloud
+-from dharma_perception.core.filtering import Obstacles, obstacle_points, self_mask
++from dharma_perception.core.filtering import Obstacles, dock_mask, obstacle_points, self_mask
+ from dharma_perception.core.livox import noise_mask
+ from dharma_perception.core.memory import NearField, ObstacleMemory
+ from dharma_perception.core.sectors import SectorLayout, kth_ranges
+@@ -28,6 +28,7 @@ class Frame:
+     tags: np.ndarray | None = None
+     tilt: np.ndarray | None = None
+     odom_base: Pose2D | None = None
++    dock: np.ndarray | None = None  # the dock tag in base_link while in view (ignore.*)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -42,6 +43,12 @@ class ScanResult:
+     depth: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+ 
+ 
++def off_dock(obstacles: Obstacles, dock: np.ndarray, config) -> Obstacles:
++    """Return the obstacle points that are not on the dock the robot walks onto."""
++    keep = ~dock_mask(obstacles.xy, obstacles.height, dock, config)
++    return Obstacles(obstacles.xy[keep], obstacles.height[keep])
++
++
+ class SectorPipeline:
+     """LiDAR and depth camera to sector scans: filters, blindness, band, binning, memories."""
+ 
+@@ -96,15 +103,19 @@ class SectorPipeline:
+             base[~on_robot], self.robot.footprint, self.robot.base_height,
+             self.config.filter, frame.tilt,
+         )  # fmt: skip
++        usable = depth is not None and not depth.reason
++        seen = depth.obstacles if usable else Obstacles.empty()
++        if frame.dock is not None:
++            obstacles = off_dock(obstacles, frame.dock, self.config.ignore)
++            seen = off_dock(seen, frame.dock, self.config.ignore)
+         front = kth_ranges(self.front, obstacles.xy, self.config.front.k)
+         safety, confirmed = self._safety(obstacles)
+         camera = np.empty(0, dtype=np.float32)
+-        if depth is not None and not depth.reason:
+-            seen = depth.obstacles.xy
+-            front = np.minimum(front, kth_ranges(self.front, seen, 1))
+-            camera = kth_ranges(self.safety, seen, 1)
++        if usable:
++            front = np.minimum(front, kth_ranges(self.front, seen.xy, 1))
++            camera = kth_ranges(self.safety, seen.xy, 1)
+             safety = np.minimum(safety, camera)
+-        remembered = self._remember(frame, confirmed, depth)
++        remembered = self._remember(frame, confirmed, depth, seen)  # dock points never stored
+         if len(remembered):
+             safety = np.minimum(safety, kth_ranges(self.safety, remembered, 1))
+         return ScanResult(front, safety, obstacles, remembered, depth=camera)
+@@ -119,7 +130,7 @@ class SectorPipeline:
+         return kth_ranges(self.safety, obstacles.xy, k), confirmed
+ 
+     def _remember(
+-        self, frame: Frame, confirmed: Obstacles, depth: DepthCloud | None
++        self, frame: Frame, confirmed: Obstacles, depth: DepthCloud | None, seen: Obstacles
+     ) -> np.ndarray:
+         """Update both memories; return the remembered points to merge into the safety scan."""
+         odom, stamp = frame.odom_base, frame.stamp
+@@ -144,7 +155,7 @@ class SectorPipeline:
+             if seeing is not None:
+                 self.depth_memory.forget(odom, seeing.contains)  # it sees there now
+             if depth is not None and not depth.reason:
+-                self.depth_memory.update(odom, depth.obstacles.xy, depth.obstacles.height, stamp)
++                self.depth_memory.update(odom, seen.xy, seen.height, stamp)
+             hidden = self.depth_memory.hidden(odom, stamp, view)
+             out.append(hidden if seeing is None else hidden[~seeing.contains(hidden)])
+         return np.vstack(out)
+diff --git a/dharma_perception/lidar_sector_node.py b/dharma_perception/lidar_sector_node.py
+index 79cf5fc..4b5210e 100644
+--- a/dharma_perception/lidar_sector_node.py
++++ b/dharma_perception/lidar_sector_node.py
+@@ -177,7 +177,8 @@ class LidarSectorNode(DharmaNode):
+         tilt = None if odom_base is None else tilt_rotation(odom_base)
+         pose = None if odom_base is None else Pose2D.from_matrix(odom_base)
+         depth = self._depth_now()
+-        result = self.pipeline.process(Frame(xyz, mount, stamp, tags, tilt, pose), depth)
++        frame = Frame(xyz, mount, stamp, tags, tilt, pose, self._dock())
++        result = self.pipeline.process(frame, depth)
+         if depth is not None and depth.reason and not result.blocked_reason:
+             self.log.warning(
+                 'depth camera not merged: scans from the LiDAR alone',
+@@ -190,6 +191,14 @@ class LidarSectorNode(DharmaNode):
+             self._last_ok = time.monotonic()
+         self._publish(stamp, result)
+ 
++    def _dock(self):
++        """Return the dock tag in base_link while it is in view (fresh TF), else None."""
++        cfg = self.config.ignore
++        if not cfg.frame:
++            return None
++        result = self.tf.fresh(self.base, cfg.frame, cfg.max_age_sec)
++        return None if result is None else result.matrix
++
+     def _odom_base(self, stamp: float):
+         """Return odom <- base at the cloud stamp (or the latest fresh one), or None."""
+         odom = self.robot.frames.odom
+diff --git a/test/unit/test_pipeline.py b/test/unit/test_pipeline.py
+index 444bffa..d12cc22 100644
+--- a/test/unit/test_pipeline.py
++++ b/test/unit/test_pipeline.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
+ import math
+ 
+ from depth_scene import l1w_mount, render
+@@ -12,6 +13,7 @@ from dharma_perception.core.config import (
+     BlindConfig,
+     DepthConfig,
+     FilterConfig,
++    IgnoreConfig,
+     MemoryConfig,
+     PerceptionConfig,
+ )
+@@ -239,3 +241,24 @@ def test_a_low_box_stays_in_the_safety_scan_while_the_robot_passes_it():
+         if k >= 3:  # confirmed from the second cloud on, at the latest
+             assert result.safety.min() == pytest.approx(nearest, abs=0.05), f't {t:.1f} s'
+     assert len(cloud.obstacles.xy) == 0  # the camera does not see it any more at the end
++
++
++def test_the_dock_in_view_is_no_obstacle():
++    """Points on the dock the robot walks onto drop out while its tag is in view; others stay."""
++    config = PerceptionConfig(ignore=IgnoreConfig(frame='charging_dock'))
++    pipeline = SectorPipeline(config, ROBOT)
++    patch = np.array([(x, y) for x in (0.58, 0.6, 0.62) for y in (-0.05, 0.0, 0.05)])
++
++    def scene(dx, dy, h=0.2):  # a block h tall at (0.6 + dx, dy) in base_link, sensor frame
++        pts = patch + (dx, dy) - MOUNT[:2, 3]
++        return np.vstack((walls(), np.column_stack((pts, np.full(len(pts), h - 0.53)))))
++
++    for pitch in (-math.pi / 2, math.pi / 2):  # tag z toward or away from the robot: sign found
++        tag = make_transform((1.4, 0.0, 0.2), quat_from_rpy(0.0, pitch, 0.0))
++        clear = SectorPipeline(config, ROBOT).process(replace(frame(scene(0, 0)), dock=tag))
++        assert clear.front.min() > 2.0  # only the walls remain
++    assert pipeline.process(frame(scene(0, 0))).front.min() == pytest.approx(0.58, abs=0.03)
++    aside = SectorPipeline(config, ROBOT).process(replace(frame(scene(0, 0.4)), dock=tag))
++    assert aside.front.min() < 1.0  # beside the box (0.4 m off the dock line): still an obstacle
++    tall = SectorPipeline(config, ROBOT).process(replace(frame(scene(0, 0, h=0.6)), dock=tag))
++    assert tall.front.min() < 1.0  # in the box but above height_max (a leg): still an obstacle
+\ No newline at end of file
