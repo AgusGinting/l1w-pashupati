@@ -52,6 +52,14 @@ def next_phase(phase, op, arc_id):
         return 'failed' if arc_id in (0, 13) else 'failing'
     if arc_id in FAILED:
         return 'failing' if op else phase
+    if phase == 'starting':
+        # ARC sits in STANDBY for its transition delay after START (3 s to COARSE,
+        # 1 s to CHARGED_EXIT): still STANDBY here means "not started yet", not failed.
+        if op == 'dock':
+            return 'charging' if arc_id == 7 else 'docking' if arc_id in DOCKING else phase
+        if op == 'undock':
+            return 'done' if arc_id == 10 else 'undocking' if arc_id in UNDOCKING else phase
+        return phase
     if op == 'dock':
         if arc_id == 7:
             return 'charging'
@@ -125,15 +133,14 @@ class Bridge:
                 return False, 'ARC_OFFLINE no /arc/arc_state'
             if self.arc_id not in allowed:
                 return False, f'BUSY arc_state={ARC_STATES.get(self.arc_id)}'
-            before = self.arc_id
             self.op, self.error, self.arc_err = op, '', ''
-            self.phase = 'docking' if op == 'dock' else 'undocking'
+            self.phase = 'starting'
         deadline = time.monotonic() + START_TIMEOUT_S
         while time.monotonic() < deadline:
             self.publish(CMD_START, sec)
             time.sleep(0.5)
             with self.lock:
-                if self.arc_id != before:
+                if self.phase != 'starting':   # ARC left STANDBY (or failed): accepted
                     return True, ''
         with self.lock:
             self.op, self.phase, self.error = None, 'failed', 'START_TIMEOUT'
@@ -167,6 +174,7 @@ class Bridge:
                 'dock_state': DOCK_STATES.get(self.dock_id, 'UNKNOWN'),
                 'charging': self.dock_id == 2,
                 'error': self.error,
+                'op': self.op,
                 'age': round(age, 2) if age is not None else None,
                 'online': age is not None and age < STALE_S,
             }
@@ -195,6 +203,16 @@ def serve(bridge, bind, port):
 
 
 def self_test():
+    # Regression 21:34: ARC stays in STANDBY ~3 s after START; that is not a failure.
+    s = 'starting'
+    for _ in range(30):
+        s = next_phase(s, 'dock', 0)
+    assert s == 'starting'
+    assert next_phase(s, 'dock', 4) == 'docking'
+    assert next_phase('starting', 'dock', 11) == 'failing'
+    u = next_phase('starting', 'undock', 0); assert u == 'starting'   # 1 s CHARGED_EXIT delay
+    assert next_phase(u, 'undock', 8) == 'undocking'
+    assert next_phase('starting', 'undock', 10) == 'done'
     p = next_phase('idle', 'dock', 4); assert p == 'docking'
     p = next_phase(p, 'dock', 5); assert p == 'docking'
     assert next_phase(p, 'dock', 7) == 'charging'

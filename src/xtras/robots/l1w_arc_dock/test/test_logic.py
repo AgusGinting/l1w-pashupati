@@ -10,7 +10,9 @@ def test_docking_state_mapping():
     from l1w_arc_dock.arc_dock_node import charge_state, docking_state
     from dharma_interfaces.msg import DockingStatus as S
 
-    assert docking_state('docking', 0, False, False) == S.SEARCHING   # ARC 3 s start delay
+    assert docking_state('starting', 0, False, False, 'dock') == S.SEARCHING    # ARC 3 s start delay
+    assert docking_state('starting', 0, False, False, 'undock') == S.UNDOCKING  # 1 s exit delay
+    assert docking_state('docking', 0, False, False) == S.SEARCHING
     assert docking_state('docking', 4, False, False) == S.CENTERING
     assert docking_state('docking', 5, False, False) == S.APPROACHING
     assert docking_state('docking', 6, False, False) == S.SITTING

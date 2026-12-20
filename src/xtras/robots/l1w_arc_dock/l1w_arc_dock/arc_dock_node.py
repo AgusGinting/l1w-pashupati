@@ -21,7 +21,7 @@ import time
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
@@ -39,10 +39,12 @@ ARC_TO_DOCKING = {4: S.CENTERING, 5: S.APPROACHING, 6: S.SITTING,
 OFFLINE_FAIL_S = 2.0
 
 
-def docking_state(phase, arc_id, charging, resuming):
+def docking_state(phase, arc_id, charging, resuming, op=None):
     """DockingStatus.state for a bridge status. Pure, so it is unit tested."""
     if resuming or phase == 'failing':  # handing control back / ARC backing off after a failure
         return S.UNDOCKING
+    if phase == 'starting':             # ARC accepted START, still in its STANDBY delay
+        return S.UNDOCKING if op == 'undock' else S.SEARCHING
     if phase == 'failed':
         return S.FAILED
     if phase in ('idle', 'done'):
@@ -286,7 +288,8 @@ class ArcDockNode(Node):
         if not st.get('online') and not op and not resuming:
             phase = 'idle'          # ARC down while nothing runs is not a docking failure
             message = 'ARC tidak terhubung'
-        state = docking_state(phase, st.get('arc_state_id'), bool(st.get('charging')), resuming)
+        state = docking_state(phase, st.get('arc_state_id'), bool(st.get('charging')), resuming,
+                              st.get('op'))
         self.publish(state, bool(st.get('charging')), message)
 
     def publish(self, state, charging, message):
@@ -309,6 +312,8 @@ def main():
     ex.add_node(node)
     try:
         ex.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
