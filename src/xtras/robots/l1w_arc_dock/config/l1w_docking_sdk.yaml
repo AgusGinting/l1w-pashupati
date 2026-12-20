@@ -31,9 +31,9 @@ docking_node:
     approach:
       speed: 0.08                   # 0.15 m/s hit the dock plate with 5 cm lateral error
       min_speed: 0.03
-      blind_distance: 0.35          # the tag leaves the view / gets noisy; the robot climbs the plate
+      blind_distance: 0.15          # tag pose stays fresh to the seat (0.674 m, conf 1.0); 0.35 left 35 cm to odom
     settle:
-      distance_tolerance: 0.04
+      distance_tolerance: 0.02      # contact window is ~2 cm (0.674 missed, 0.715 charges)
       lateral_tolerance: 0.03
       yaw_tolerance_deg: 4.0          # standing sway reads +-2.7 deg
     hooks:
@@ -55,7 +55,7 @@ docking_node:
 
 dock_support_node:
   ros__parameters:
-    still_threshold: 0.012           # below dog_task stationary_thresh 0.02
+    still_threshold: 0.03            # stillness is not what makes it soft (05:39 soft after a 12 s timeout); short settle only
     still_hold: 1.5               # 0.6 s let dog_task still drop hard (04:42)
     still_timeout: 12.0             # then motor stop anyway (may drop hard)
     bridge_host: 127.0.0.1

@@ -33,9 +33,9 @@ docking_node:
     approach:
       speed: 0.08
       min_speed: 0.03
-      blind_distance: 0.35
+      blind_distance: 0.15 # the tag stays fresh to the seat; 0.35 left 35 cm to odometry
     settle:
-      distance_tolerance: 0.04
+      distance_tolerance: 0.02 # the contact window is ~2 cm (0.674 missed, 0.715 charges)
       lateral_tolerance: 0.03
       yaw_tolerance_deg: 4.0 # standing sway reads +-2.7 deg
     hooks:
