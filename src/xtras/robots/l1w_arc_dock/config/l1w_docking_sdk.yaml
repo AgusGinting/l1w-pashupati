@@ -56,8 +56,8 @@ docking_node:
 dock_support_node:
   ros__parameters:
     still_threshold: 0.012           # below dog_task stationary_thresh 0.02
-    still_hold: 0.6
-    still_timeout: 8.0               # then motor stop anyway (may drop hard)
+    still_hold: 1.5               # 0.6 s let dog_task still drop hard (04:42)
+    still_timeout: 12.0             # then motor stop anyway (may drop hard)
     bridge_host: 127.0.0.1
     bridge_port: 47220
     camera_frame: front_camera_optical_frame

@@ -11,6 +11,7 @@ because the vendor stack lives on another RMW and domain):
 
 It never commands motion or control right, and sends ARC nothing but perception and power.
 """
+import collections
 import json
 import socket
 import threading
@@ -116,8 +117,10 @@ class DockSupportNode(Node):
         # ctrl_mode 0x33 for ~2 s) when CmdUnpacker::IsStationary() holds (stationary_thresh
         # 0.02 in its config); a robot still swaying drops limp at once (0x12 -> 0x0).
         self.still_threshold = float(p('still_threshold', 0.012).value)
-        self.still_hold = float(p('still_hold', 0.6).value)
-        self.still_timeout = float(p('still_timeout', 8.0).value)
+        # 0.6 s was too short: 04:42/04:43 passed it yet dog_task still dropped hard
+        self.still_hold = float(p('still_hold', 1.5).value)
+        self.still_timeout = float(p('still_timeout', 12.0).value)
+        self.recent = collections.deque()
         self.last_motion_t = time.monotonic()
         self.odom_seen = False
 
@@ -237,8 +240,19 @@ class DockSupportNode(Node):
 
     def on_odom(self, msg):
         self.odom_seen = True
-        if motion_of(msg.twist.twist) > self.still_threshold:
-            self.last_motion_t = time.monotonic()
+        now, tw = time.monotonic(), msg.twist.twist
+        self.recent.append((now, abs(tw.linear.x), abs(tw.linear.y), abs(tw.angular.x),
+                            abs(tw.angular.y), abs(tw.angular.z)))
+        while self.recent and now - self.recent[0][0] > 2.0:
+            self.recent.popleft()
+        if motion_of(tw) > self.still_threshold:
+            self.last_motion_t = now
+
+    def recent_peaks(self, window):
+        """Largest |vx vy wx wy wz| over the last `window` s, for the log (compare with dog_task)."""
+        now = time.monotonic()
+        rows = [r[1:] for r in list(self.recent) if now - r[0] <= window]
+        return ' '.join(f'{max(c):.3f}' for c in zip(*rows)) if rows else 'no odom'
 
     def srv_sit(self, req, res):
         """Hook 'sit': wait until the robot is still, then motor stop, so it lowers softly."""
@@ -249,6 +263,7 @@ class DockSupportNode(Node):
                 still = True
                 break
             time.sleep(0.05)
+        peaks = self.recent_peaks(self.still_hold)
         if not self.stop_cli.wait_for_service(timeout_sec=2.0):
             res.success, res.message = False, f'{self.stop_cli.srv_name} tidak tersedia'
             return res
@@ -260,10 +275,12 @@ class DockSupportNode(Node):
             return res
         waited = time.monotonic() - start
         res.success = fut.result().success
-        res.message = (f'motor stop setelah robot diam {waited:.1f} dtk' if still else
+        res.message = (f'motor stop setelah menunggu {waited:.1f} dtk (diam {self.still_hold:.1f} dtk)'
+                       if still else
                        f'motor stop: robot tidak diam dalam {self.still_timeout:.0f} dtk, '
                        f'turun mungkin tidak halus')
-        self.get_logger().info(f'dock_sit: {res.message}')
+        self.get_logger().info(f'dock_sit: {res.message}; peak vx vy wx wy wz over '
+                               f'{self.still_hold:.1f} s: {peaks}')
         return res
 
     def srv_power_on(self, req, res):
