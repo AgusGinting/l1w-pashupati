@@ -39,7 +39,7 @@ docking_node:
       lateral_tolerance: 0.03
       yaw_tolerance_deg: 4.0 # standing sway reads +-2.7 deg
     hooks:
-      sit: [/l1w/emergency_stop] # the real sit on the L1W (motors off, as ARC on the dock); sit_down is only the crawl pose
+      sit: [/l1w/dock_sit] # motor stop once the robot is still (dog_task only lowers softly then); sit_down is only the crawl pose
       charge: [/l1w/dock_power/on]
       stop_charge: [/l1w/dock_power/off]
       stand: [/l1w/stand_up]

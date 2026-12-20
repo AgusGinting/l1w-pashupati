@@ -24,6 +24,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 
 from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
@@ -43,6 +44,12 @@ REASONS = {  # bridge error code -> what the operator reads in the hook result
     'NOT_READY': 'arc_bridge belum selesai memeriksa publisher /arc/arc_state',
     'BRIDGE_UNREACHABLE': 'arc_bridge tidak terjangkau',
 }
+
+
+def motion_of(twist):
+    """Largest body rate of an odom twist: linear x/y (m/s) and angular x/y/z (rad/s)."""
+    lin, ang = twist.linear, twist.angular
+    return max(abs(lin.x), abs(lin.y), abs(ang.x), abs(ang.y), abs(ang.z))
 
 
 def charge_state(state, power):
@@ -105,6 +112,14 @@ class DockSupportNode(Node):
         self.perception_states = set(p('perception_states', [1, 2, 3, 4, 5, 9]).value)
         self.power_timeout = float(p('power_timeout', 25.0).value)
         robot_ns = '/' + p('robot_ns', 'l1w').value.strip('/')
+        # dock_sit: dog_task only lowers the body softly on motor stop (CMD_EMERGENCY_STOP,
+        # ctrl_mode 0x33 for ~2 s) when CmdUnpacker::IsStationary() holds (stationary_thresh
+        # 0.02 in its config); a robot still swaying drops limp at once (0x12 -> 0x0).
+        self.still_threshold = float(p('still_threshold', 0.012).value)
+        self.still_hold = float(p('still_hold', 0.6).value)
+        self.still_timeout = float(p('still_timeout', 8.0).value)
+        self.last_motion_t = time.monotonic()
+        self.odom_seen = False
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -127,6 +142,10 @@ class DockSupportNode(Node):
                             callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_power/off', self.srv_power_off,
                             callback_group=cb)
+        self.create_subscription(Odometry, f'{robot_ns}/odom', self.on_odom, 10, callback_group=cb)
+        self.stop_cli = self.create_client(
+            Trigger, p('sit_service', f'{robot_ns}/emergency_stop').value, callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/dock_sit', self.srv_sit, callback_group=cb)
         self.create_timer(1.0 / rate, self.tick, callback_group=cb)
         self.get_logger().info(
             f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
@@ -211,6 +230,37 @@ class DockSupportNode(Node):
                 return False, reason_text(st)
             time.sleep(0.2)
         return False, f'timeout {self.power_timeout:.0f} s (power={power})'
+
+    def on_odom(self, msg):
+        self.odom_seen = True
+        if motion_of(msg.twist.twist) > self.still_threshold:
+            self.last_motion_t = time.monotonic()
+
+    def srv_sit(self, req, res):
+        """Hook 'sit': wait until the robot is still, then motor stop, so it lowers softly."""
+        start = time.monotonic()
+        still = False
+        while time.monotonic() - start < self.still_timeout:
+            if self.odom_seen and time.monotonic() - self.last_motion_t >= self.still_hold:
+                still = True
+                break
+            time.sleep(0.05)
+        if not self.stop_cli.wait_for_service(timeout_sec=2.0):
+            res.success, res.message = False, f'{self.stop_cli.srv_name} tidak tersedia'
+            return res
+        fut = self.stop_cli.call_async(Trigger.Request())
+        done = threading.Event()
+        fut.add_done_callback(lambda _: done.set())
+        if not done.wait(3.0) or fut.result() is None:
+            res.success, res.message = False, 'motor stop tidak dijawab'
+            return res
+        waited = time.monotonic() - start
+        res.success = fut.result().success
+        res.message = (f'motor stop setelah robot diam {waited:.1f} dtk' if still else
+                       f'motor stop: robot tidak diam dalam {self.still_timeout:.0f} dtk, '
+                       f'turun mungkin tidak halus')
+        self.get_logger().info(f'dock_sit: {res.message}')
+        return res
 
     def srv_power_on(self, req, res):
         ok, why = self.run_power('power_on', 'on')
