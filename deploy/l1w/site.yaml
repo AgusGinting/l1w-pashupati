@@ -109,6 +109,9 @@ path_follower_node:
     low_battery: 0.25
     path_shift:
       clearance: 0.05
+    detour:
+      after_sec: 5.0 # 1.5 turned a person passing beside into a 2 m dodge (07:30)
+      length: 1.0
     safety:
       lateral_margin: 0.05
 
