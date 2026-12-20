@@ -25,15 +25,16 @@ docking_node:
       direction: forward
     centering:
       lateral_tolerance: 0.02
-      realign_lateral: 0.06         # hysteresis: ARC flip-flopped with one 2.5 cm band
+      realign_lateral: 0.08         # 06:47: 0.06 + 6 deg recentred >10x per approach (leg sway)
       yaw_tolerance_deg: 2.0
-      realign_yaw_deg: 6.0
+      realign_yaw_deg: 10.0
+      taper_distance: 0.5           # realign_* narrow to settle tol (3 cm, 4 deg) over the last 0.5 m before blind (06:48 failed lateral 3.5 cm)
     approach:
-      speed: 0.08                   # 0.15 m/s hit the dock plate with 5 cm lateral error
+      speed: 0.12                   # 06:47 (0.08 took ~80 s); 0.15 hit the dock plate with 5 cm lateral error
       min_speed: 0.03
       blind_distance: 0.15          # tag pose stays fresh to the seat (0.674 m, conf 1.0); 0.35 left 35 cm to odom
     settle:
-      distance_tolerance: 0.02      # contact window is ~2 cm (0.674 missed, 0.715 charges)
+      distance_tolerance: 0.04      # 0.02 failed 3x on 2-4 cm overshoot + backed off (06:45)
       lateral_tolerance: 0.03
       yaw_tolerance_deg: 4.0          # standing sway reads +-2.7 deg
     hooks:

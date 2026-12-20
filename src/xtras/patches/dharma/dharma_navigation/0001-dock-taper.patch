@@ -1,0 +1,128 @@
+diff --git a/dharma_navigation/dharma_navigation/core/config/docking.py b/dharma_navigation/dharma_navigation/core/config/docking.py
+index 6baabc3..039c1e5 100644
+--- a/dharma_navigation/dharma_navigation/core/config/docking.py
++++ b/dharma_navigation/dharma_navigation/core/config/docking.py
+@@ -67,6 +67,10 @@ class CenteringConfig:
+     realign_yaw_deg: float = param(
+         8.0, min=0.5, max=60.0, unit='deg', doc='further off the heading: stop and centre'
+     )
++    taper_distance: float = param(
++        0.0, min=0.0, max=5.0, unit='m',
++        doc='realign_* narrow to the settle tolerances over this much of the approach (0: off)',
++    )  # fmt: skip
+     hold_sec: float = param(
+         0.3, min=0.0, max=10.0, unit='s', doc='centred this long before walking on'
+     )
+@@ -237,6 +241,11 @@ class DockingConfig:
+             problems.append('centering.lateral_tolerance must be below realign_lateral')
+         if c.yaw_tolerance_deg >= c.realign_yaw_deg:
+             problems.append('centering.yaw_tolerance_deg must be below realign_yaw_deg')
++        s = self.settle
++        if c.taper_distance > 0.0 and (
++            c.lateral_tolerance >= s.lateral_tolerance or c.yaw_tolerance_deg >= s.yaw_tolerance_deg
++        ):
++            problems.append('centering tolerances must be below the settle ones to taper')
+         if a.min_speed > a.speed:
+             problems.append('approach.min_speed must not exceed approach.speed')
+         if a.position_tolerance > self.settle.distance_tolerance:
+diff --git a/dharma_navigation/dharma_navigation/core/docking/control.py b/dharma_navigation/dharma_navigation/core/docking/control.py
+index 4c6585b..9677dce 100644
+--- a/dharma_navigation/dharma_navigation/core/docking/control.py
++++ b/dharma_navigation/dharma_navigation/core/docking/control.py
+@@ -5,7 +5,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ import math
+ 
+-from dharma_navigation.core.config.docking import ApproachConfig, CenteringConfig
++from dharma_navigation.core.config.docking import ApproachConfig, CenteringConfig, SettleConfig
+ from dharma_navigation.core.controllers.base import Command
+ from dharma_navigation.core.docking.geometry import DockErrors
+ from dharma_utils.math import clamp_abs, wrap_angle
+@@ -30,8 +30,9 @@ class DockController:
+         can_strafe: bool,
+         limits: DockLimits,
+         sign: float = 1.0,
++        settle: SettleConfig | None = None,
+     ):
+-        self.centering, self.approach = centering, approach
++        self.centering, self.approach, self.settle = centering, approach, settle
+         self.can_strafe, self.limits, self.sign = can_strafe, limits, sign
+ 
+     # ------------------------------------------------------------------ tests on the errors
+@@ -53,9 +54,22 @@ class DockController:
+         """Return True when the robot must stop walking and centre again."""
+         if e.remaining <= self.approach.blind_distance:
+             return False  # too close to see well: go on, the settle check decides
++        lateral, yaw = self.realign_limits(e)
++        too_far = self.can_strafe and abs(e.lateral) > lateral
++        return too_far or abs(self.heading_error(e)) > yaw
++
++    def realign_limits(self, e: DockErrors) -> tuple[float, float]:
++        """Return the (lateral m, yaw rad) limits past which walking stops to centre again."""
++        # centering.taper_distance narrows them from realign_* to the settle tolerances toward
++        # the dock, so the robot reaches the blind zone already within them
+         c = self.centering
+-        too_far = self.can_strafe and abs(e.lateral) > c.realign_lateral
+-        return too_far or abs(self.heading_error(e)) > math.radians(c.realign_yaw_deg)
++        lateral, yaw = c.realign_lateral, math.radians(c.realign_yaw_deg)
++        if c.taper_distance <= 0.0 or self.settle is None:
++            return lateral, yaw
++        f = min(max((e.remaining - self.approach.blind_distance) / c.taper_distance, 0.0), 1.0)
++        near_lat = self.settle.lateral_tolerance
++        near_yaw = math.radians(self.settle.yaw_tolerance_deg)
++        return near_lat + f * (lateral - near_lat), near_yaw + f * (yaw - near_yaw)
+ 
+     def arrived(self, e: DockErrors) -> bool:
+         """Return True at the goal distance (or past it)."""
+@@ -74,7 +88,7 @@ class DockController:
+         speed = self._speed(e)
+         if self.can_strafe:
+             # slower while still beside the line, never stopped by it (off_line stops it)
+-            lateral = min(abs(e.lateral) / self.centering.realign_lateral, 1.0)
++            lateral = min(abs(e.lateral) / self.realign_limits(e)[0], 1.0)
+             return self._omni(e, speed * (1.0 - 0.5 * lateral))
+         heading = self.heading_error(e)
+         along = speed * max(math.cos(heading), 0.0)
+diff --git a/dharma_navigation/dharma_navigation/core/docking/fsm.py b/dharma_navigation/dharma_navigation/core/docking/fsm.py
+index be7d725..9a06170 100644
+--- a/dharma_navigation/dharma_navigation/core/docking/fsm.py
++++ b/dharma_navigation/dharma_navigation/core/docking/fsm.py
+@@ -52,7 +52,7 @@ class Docking(SeatedPhases):
+         self.config = c = config
+         self.sign = direction_sign(c.goal)
+         self.controller = DockController(
+-            c.centering, c.approach, self.can_strafe, self.limits, self.sign
++            c.centering, c.approach, self.can_strafe, self.limits, self.sign, c.settle
+         )
+         s = c.supervision
+         yaw = math.radians(s.stall_yaw_deg)
+diff --git a/dharma_navigation/test/unit/test_docking_geometry.py b/dharma_navigation/test/unit/test_docking_geometry.py
+index 0155b6e..6a0760a 100644
+--- a/dharma_navigation/test/unit/test_docking_geometry.py
++++ b/dharma_navigation/test/unit/test_docking_geometry.py
+@@ -104,3 +104,25 @@ def test_field_check_warns_when_the_goal_is_inside_the_mux_field():
+     assert not field_problems(close, robot, 0.03, margin=0.0, human_speed=0.0)
+     far = CFG.goal.__class__(distance=0.8)
+     assert not field_problems(far, robot, 0.03, margin=0.15, human_speed=0.5)
++
++
++def test_realign_limits_narrow_toward_the_dock():
++    import dataclasses
++
++    centering = dataclasses.replace(CFG.centering, taper_distance=0.5)
++    ctl = DockController(centering, CFG.approach, True, DockLimits(), settle=CFG.settle)
++    blind = CFG.approach.blind_distance
++    far_lat, far_yaw = ctl.realign_limits(DockErrors(blind + 0.6, 0.0, 0.0))
++    mid_lat, _ = ctl.realign_limits(DockErrors(blind + 0.25, 0.0, 0.0))
++    near_lat, near_yaw = ctl.realign_limits(DockErrors(blind, 0.0, 0.0))
++    assert far_lat == centering.realign_lateral
++    assert math.isclose(far_yaw, math.radians(centering.realign_yaw_deg))
++    assert near_lat < mid_lat < far_lat
++    assert math.isclose(mid_lat, (CFG.settle.lateral_tolerance + far_lat) / 2)
++    assert math.isclose(near_lat, CFG.settle.lateral_tolerance)
++    assert math.isclose(near_yaw, math.radians(CFG.settle.yaw_tolerance_deg))
++    side = (far_lat + CFG.settle.lateral_tolerance) / 2 + 0.005  # just past the midway limit
++    assert not ctl.off_line(DockErrors(blind + 0.6, side, 0.0))
++    assert ctl.off_line(DockErrors(blind + 0.05, side, 0.0))
++    off = DockController(CFG.centering, CFG.approach, True, DockLimits(), settle=CFG.settle)
++    assert off.realign_limits(DockErrors(blind + 0.01, 0.0, 0.0))[0] == CFG.centering.realign_lateral
