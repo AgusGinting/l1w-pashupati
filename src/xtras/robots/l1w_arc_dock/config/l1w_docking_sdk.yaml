@@ -17,9 +17,11 @@ docking_node:
                                     # the pose is noisy far out, docking_node smooths/rejects outliers
       timeout_sec: 0.5
     goal:
-      distance: 0.670               # ARC pre-sit pose; sitting brings base_link back ~5.5 cm
-      lateral_offset: 0.011
-      yaw_offset_deg: 0.0           # computed +0.01 deg: below anything the robot can hold
+      # measured 2026-12-21 (~/dock_poses on the Jetson): standing pre-sit 0.684 m, seated on
+      # the contacts 0.715 m; motor stop drops the body ~3 cm away from the tag.
+      distance: 0.685
+      lateral_offset: 0.0           # measured +0.004 standing, -0.000 seated
+      yaw_offset_deg: -1.0          # seated -0.94 deg (standing reads sway +-2.7 deg)
       direction: forward
     centering:
       lateral_tolerance: 0.02
@@ -33,7 +35,7 @@ docking_node:
     settle:
       distance_tolerance: 0.04
       lateral_tolerance: 0.03
-      yaw_tolerance_deg: 3.0
+      yaw_tolerance_deg: 4.0          # standing sway reads +-2.7 deg
     hooks:
       # On the L1W the SDK 'sit_down' is a crawl pose; the real sit is motor stop (emergency_stop,
       # motors relaxed), as ARC does on the dock (ctrl_mode 0x0): the body settles onto the dock

@@ -21,9 +21,9 @@ docking_node:
       max_range: 3.5 # the robot backs off past 2.5 m between attempts
       timeout_sec: 0.5
     goal:
-      distance: 0.670 # ARC pre-sit pose from the dock calibration
-      lateral_offset: 0.011
-      yaw_offset_deg: 0.0
+      distance: 0.685 # measured standing pre-sit; motor stop drops the body ~3 cm back to 0.715
+      lateral_offset: 0.0
+      yaw_offset_deg: -1.0 # measured seated -0.94 deg
       direction: forward
     centering:
       lateral_tolerance: 0.02
@@ -37,7 +37,7 @@ docking_node:
     settle:
       distance_tolerance: 0.04
       lateral_tolerance: 0.03
-      yaw_tolerance_deg: 3.0
+      yaw_tolerance_deg: 4.0 # standing sway reads +-2.7 deg
     hooks:
       sit: [/l1w/emergency_stop] # the real sit on the L1W (motors off, as ARC on the dock); sit_down is only the crawl pose
       charge: [/l1w/dock_power/on]
