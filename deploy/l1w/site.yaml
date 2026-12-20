@@ -141,6 +141,14 @@ lidar_sector_node:
       height_min: 0.12
     memory:
       enabled: false
+    # The dock base (>12 cm, under the body when seated) is no obstacle while the tag is in view:
+    # charging_dock is only fresh while dock_support_node docks. Before 0.1 m: the post still is.
+    ignore:
+      frame: charging_dock
+      normal_axis: z
+      near: 0.1
+      far: 1.0
+      half_width: 0.25
 
 video_stream_node: # the handheld WebRTC video
   ros__parameters:
