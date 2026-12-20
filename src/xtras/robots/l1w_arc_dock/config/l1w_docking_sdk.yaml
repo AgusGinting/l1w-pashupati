@@ -19,7 +19,7 @@ docking_node:
     goal:
       # measured 2026-12-21 (~/dock_poses on the Jetson): standing pre-sit 0.684 m, seated on
       # the contacts 0.715 m; motor stop drops the body ~3 cm away from the tag.
-      distance: 0.745         # best seat (user, 06:05) 0.735; a prompt soft sit lands ~1 cm short of the stop
+      distance: 0.760         # user choice 06:40 (best seat 0.735; prompt soft sit lands ~4.5 cm short: 0.725 -> 0.680)
       lateral_offset: 0.0           # measured +0.004 standing, -0.000 seated
       yaw_offset_deg: -1.0          # seated -0.94 deg (standing reads sway +-2.7 deg)
       direction: forward
