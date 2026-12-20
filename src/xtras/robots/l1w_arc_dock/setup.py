@@ -14,7 +14,7 @@ setup(
         ('share/' + package_name + '/systemd',
          ['systemd/l1w-arc-bridge.service', 'systemd/l1w-arc-bridge-sdk.service']),
         ('share/' + package_name + '/launch', ['launch/l1w.launch.py']),
-        ('share/' + package_name + '/config', ['config/l1w_docking_sdk.yaml']),
+        ('share/' + package_name + '/config', ['config/l1w_docking_sdk.yaml', 'config/robot_l1w.yaml']),
         ('share/' + package_name + '/scripts', ['scripts/dock_mode.sh']),
     ],
     install_requires=['setuptools'],

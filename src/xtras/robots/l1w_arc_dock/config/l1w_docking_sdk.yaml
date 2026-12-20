@@ -40,7 +40,10 @@ docking_node:
       stand: [/l1w/stand_up]
       timeout_sec: 30.0             # dock_power/on waits up to 25 s for contact + power
     charge:
-      confirm_timeout_sec: 30.0     # a hot battery (~46 C) refuses current: reported as failed
+      # 0: DOCKED at once, message follows the battery live ("docked: battery not charging" ->
+      # "docked: charging"). The BMS refuses current above ~45 C; the robot must stay seated to
+      # cool down instead of being reported FAILED after 30 s.
+      confirm_timeout_sec: 0.0
     undock:
       distance: 0.6                 # clear of the dock plate before navigation resumes
 

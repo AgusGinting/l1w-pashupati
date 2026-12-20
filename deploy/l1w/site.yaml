@@ -45,7 +45,7 @@ docking_node:
       stand: [/l1w/stand_up]
       timeout_sec: 30.0
     charge:
-      confirm_timeout_sec: 30.0
+      confirm_timeout_sec: 0.0 # DOCKED at once: a hot battery (>45 C) refuses current, the robot stays seated to cool
     undock:
       distance: 0.6
 

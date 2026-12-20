@@ -60,7 +60,8 @@ def docking_state(phase, arc_id, charging, resuming, op=None):
     return S.IDLE
 
 
-def charging_status(dock_on, battery_seen, since_current, since_dock_on, hold, grace):
+def charging_status(dock_on, battery_seen, since_current, since_dock_on, hold, grace,
+                    temp=None, hot=45.0):
     """(charging, message) while sitting on the dock. Pure, so it is unit tested.
 
     dock_on: the dock reports CHARGING (pins energised). That alone is not charging: a
@@ -75,6 +76,9 @@ def charging_status(dock_on, battery_seen, since_current, since_dock_on, hold, g
         return True, 'di dock, mengisi'
     if since_dock_on is not None and since_dock_on < grace:
         return False, 'di dock, menunggu arus pengisian'
+    if temp is not None and temp == temp and temp >= hot:   # temp == temp: not NaN
+        # Seen on the L1W: the BMS keeps its charge MOS off above ~45 C (46 C every time).
+        return False, f'di dock, baterai panas {temp:.0f} °C: BMS menahan pengisian, menunggu dingin'
     return False, 'di dock, dock ON tapi baterai tidak menerima arus'
 
 
@@ -132,6 +136,8 @@ class ArcDockNode(Node):
         self.charge_hold = p('charge_hold', 5.0).value
         self.charge_grace = p('charge_grace', 15.0).value
         self.battery_seen = False
+        self.battery_temp = None
+        self.battery_hot = p('battery_hot_temp', 45.0).value
         self.last_current_t = None     # last battery sample above charge_current_min
         self.dock_on_t = None          # when the dock started reporting CHARGING
         self.control_seen = False      # first /control/status is a baseline, not an edge
@@ -181,6 +187,7 @@ class ArcDockNode(Node):
 
     def on_battery(self, msg):
         self.battery_seen = True
+        self.battery_temp = msg.temperature
         if msg.current > self.charge_min_a:
             self.last_current_t = time.monotonic()
 
@@ -362,7 +369,7 @@ class ArcDockNode(Node):
             dock_on, self.battery_seen,
             now - self.last_current_t if self.last_current_t else None,
             now - self.dock_on_t if self.dock_on_t else None,
-            self.charge_hold, self.charge_grace)
+            self.charge_hold, self.charge_grace, self.battery_temp, self.battery_hot)
         with self.lock:
             self.status = st
             op = self.op

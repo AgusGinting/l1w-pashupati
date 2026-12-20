@@ -33,6 +33,11 @@ def test_docking_state_mapping():
     assert charging_status(True, True, None, 3.0, hold, grace)[1] == 'di dock, menunggu arus pengisian'
     c, m = charging_status(True, True, 40.0, 60.0, hold, grace)
     assert c is False and 'tidak menerima arus' in m
+    c, m = charging_status(True, True, 40.0, 60.0, hold, grace, 46.0)
+    assert c is False and 'panas 46' in m                                  # BMS over-temperature
+    assert 'tidak menerima arus' in charging_status(True, True, None, 60.0, hold, grace, 30.0)[1]
+    assert 'tidak menerima arus' in charging_status(True, True, None, 60.0, hold, grace,
+                                                    float('nan'))[1]
     assert charge_state(S.FAILED) == 'error'
     assert charge_state(S.APPROACHING) == 'docking'
     assert charge_state(S.IDLE) == 'idle'

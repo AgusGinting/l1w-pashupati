@@ -1,0 +1,26 @@
+# The L1W robot profile (ROBOT_PARAMS in pashupati.env): the stack's config/robot.yaml with the
+# measured nose. Keep the rest in step with it; the bringup rejects unknown names.
+/**:
+  ros__parameters:
+    robot:
+      name: quadruped # model, for logs
+      kinematics: omni # legged: vx, vy, wz; diff for a robot that cannot strafe (max_vy 0)
+      base_height: 0.35 # m, base_link above the floor when standing
+      footprint: # m, base_link to the edges (x forward, y left): body and legs
+        # The body mesh ends at x 0.282, the front sensors at ~0.29, plus 2 cm for the brackets.
+        # 0.40 left the docking goal (0.670 m from the tag) inside the mux field.
+        front: 0.31
+        rear: 0.40
+        half_width: 0.28
+      limits:
+        max_vx: 1.0 # m/s, nothing may command more
+        max_vy: 0.5 # m/s
+        max_wz: 1.5 # rad/s
+        max_accel: 0.5 # m/s^2
+        max_decel: 0.6 # m/s^2, MEASURE: braking from full speed on the site's floor
+        max_yaw_accel: 1.5 # rad/s^2
+        reaction_time: 0.25 # s, command to the robot actually braking (sensing + transport)
+      frames:
+        map: map
+        odom: odom
+        base: base_link
