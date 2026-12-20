@@ -41,6 +41,11 @@ sudo systemctl start pashupati
   in `/usr/local` breaks the apt OpenCV.
 - `ROBOT_PRESTART` stops the vendor's `driver-livox` and `forward`: Pashupati runs its own Livox
   driver.
+- No RealSense is fitted: `l1w_arc_dock/l1w.launch.py` starts `l1w_bringup` with `use_camera:=false`,
+  `lidar_sector_node.depth` is off and the health monitor watches the RTSP camera instead.
+- AprilTag 0 (the dock) is not detected by Pashupati: the vendor's ARC reads it itself, and its stale
+  TF here made the health monitor halve every command, the handheld's stick too.
+- `CC_URL` is empty (no NETRA uplink) until the command center is reachable.
 
 ## Docking and charging
 

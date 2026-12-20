@@ -28,6 +28,14 @@ health_monitor_node:
   ros__parameters:
     nodes:
       expected: [/l1w/l1w_driver_node]
+    sensors:
+      # stack.yaml's list without the RealSense (not fitted on this L1W); the RTSP camera instead
+      topics:
+        - /livox/lidar:5.0
+        - /Odometry:8.0
+        - /perception/sector_scan:5.0
+        - /front_camera/camera_info:5.0:0
+        - /{robot_ns}/odom:10.0
 
 rtsp_camera:
   ros__parameters:
@@ -53,9 +61,9 @@ apriltag:
     detector:
       decimate: 1.0
     tag:
-      ids: [0, 5]
-      frames: [charging_dock, base_map]
-      sizes: [0.15, 0.15]
+      ids: [5] # 0 (the dock) is read by the vendor ARC itself; its TF here halved the speed when stale
+      frames: [base_map]
+      sizes: [0.15]
 
 path_follower_node:
   ros__parameters:
@@ -84,7 +92,7 @@ localization_node:
     tag:
       auto_localize: false
       auto_correct: false
-      frames: [base_map, charging_dock]
+      frames: [base_map]
       camera_frame: front_camera_optical_frame
     assume_start_origin: true
 
@@ -100,6 +108,8 @@ lidar_sector_node:
       height_min: 0.12
     memory:
       enabled: false
+    depth:
+      enabled: false # no RealSense on this L1W: the LiDAR alone
 
 video_stream_node: # the handheld WebRTC video
   ros__parameters:

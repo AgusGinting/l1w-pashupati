@@ -19,9 +19,15 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value='l1w'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
+        # This L1W carries no RealSense: its node only kept failing and the health monitor
+        # reported its missing camera_info (true: start it, as l1w_bringup does by default).
+        DeclareLaunchArgument('use_camera', default_value='false'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(bringup),
-            launch_arguments={'namespace': namespace}.items(),
+            launch_arguments={
+                'namespace': namespace,
+                'use_camera': LaunchConfiguration('use_camera'),
+            }.items(),
         ),
         Node(
             package='l1w_arc_dock',
