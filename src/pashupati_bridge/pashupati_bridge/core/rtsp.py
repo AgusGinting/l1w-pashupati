@@ -35,7 +35,11 @@ def gstreamer_pipeline(
     size = f',width={int(width)},height={int(height)}' if width > 0 and height > 0 else ''
     rate = f'videorate max-rate={max_rate(max_fps)} ! ' if max_fps > 0.0 else ''
     if decoder == 'jetson':
-        decode = f'nvv4l2decoder ! nvvidconv ! video/x-raw,format=BGRx{size} ! {rate}videoconvert'
+        # On the Jetson videorate let a 30 fps stream through whole (measured on the L1W): the
+        # decoder drops instead, so the conversion and Python see max_fps only.
+        # shortcut: assumes a 30 fps camera; a source_fps parameter when another rate shows up.
+        drop = f' drop-frame-interval={max(1, round(30 / max_fps))}' if max_fps > 0.0 else ''
+        decode = f'nvv4l2decoder{drop} ! nvvidconv ! video/x-raw,format=BGRx{size} ! videoconvert'
     elif decoder == 'software':
         scale = f'videoscale ! video/x-raw{size} ! ' if size else ''
         decode = f'{SOFTWARE[codec]} ! {rate}{scale}videoconvert'

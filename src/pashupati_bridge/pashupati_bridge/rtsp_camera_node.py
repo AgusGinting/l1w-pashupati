@@ -137,7 +137,8 @@ class RtspCameraNode(DharmaNode):
         if cfg.publish_raw:
             self.raw_pub.publish(self.image_msg(frame, stamp))
         period = 1.0 / cfg.compressed_fps if cfg.compressed_fps > 0.0 else 0.0
-        if cfg.publish_compressed and now - self.last_jpeg >= period:
+        wanted = self.jpeg_pub.get_subscription_count() > 0  # a JPEG nobody reads costs CPU
+        if cfg.publish_compressed and wanted and now - self.last_jpeg >= period:
             ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality])
             if ok:
                 self.last_jpeg = now
