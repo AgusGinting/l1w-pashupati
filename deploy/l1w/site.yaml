@@ -116,7 +116,7 @@ anomaly_detector_node:
   ros__parameters:
     alarm_categories: [trash, spill, stain]
     image_topic: /front_camera/image_raw # the RealSense colour stream is off
-    interval_sec: 0.0 # back to back on the latest frame: the model (~2-10 s a frame) keeps it under 1 fps
+    interval_sec: 2.0 # at most 0.5 fps, only when the view changes: the GPU rests while standing (85-90 C at back to back)
 
 fleet_uplink_node:
   ros__parameters:
