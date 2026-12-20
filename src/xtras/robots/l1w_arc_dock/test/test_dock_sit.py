@@ -67,3 +67,14 @@ def test_soft_armed_lost_only_on_stand_from_passive():
     assert dog.soft_armed                               # sitting after the soft stop
     DockSupportNode.on_diag(dog, diag(control_mode='stand_up'))
     assert not dog.soft_armed                           # stand_up from passive (05:23 dropped)
+
+
+def test_remote_outside_flip_disarms():
+    from l1w_arc_dock.dock_support_node import DockSupportNode
+    dog = NS(function_mode='sdk', function_mode_t=0.0, control_mode='move', soft_armed=True,
+             flipping=True)
+    DockSupportNode.on_diag(dog, diag(function_mode='remote'))   # our own flip: stays armed
+    assert dog.soft_armed
+    dog.flipping = False
+    DockSupportNode.on_diag(dog, diag(function_mode='remote'))   # someone else's REMOTE
+    assert not dog.soft_armed

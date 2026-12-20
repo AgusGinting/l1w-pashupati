@@ -138,6 +138,7 @@ class DockSupportNode(Node):
         self.control_mode = None
         self.soft_armed = False       # unknown at start: flip before the first sit
         self.preflip = None
+        self.flipping = False
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -307,6 +308,9 @@ class DockSupportNode(Node):
             for kv in st.values:
                 if kv.key == 'function_mode':
                     self.function_mode, self.function_mode_t = kv.value, time.monotonic()
+                    if kv.value != 'sdk' and not self.flipping:
+                        self.soft_armed = False   # REMOTE outside our flip: the remote may have
+                                                  # laid it down / stood it up unseen
                 elif kv.key == 'control_mode':
                     if self.control_mode in PASSIVE_CM and kv.value not in PASSIVE_CM:
                         self.soft_armed = False   # stood up from passive: soft stop lost
@@ -336,15 +340,19 @@ class DockSupportNode(Node):
 
     def flip_to_sdk(self, deadline):
         """REMOTE -> SDK so the next motor stop lowers softly; must end in SDK (verified)."""
-        ok, why = self.trigger(self.remote_cli, max(0.5, min(3.0, deadline - time.monotonic())))
-        if not ok:
-            return False, f'remote: {why}'
-        time.sleep(self.flip_gap)
-        while time.monotonic() < deadline:
-            if self.ask_sdk(deadline):
-                self.soft_armed = True    # holds until the next stand-up from passive
-                return True, ''
-        return False, f'tidak kembali ke SDK (function_mode={self.function_mode})'
+        self.flipping = True
+        try:
+            ok, why = self.trigger(self.remote_cli, max(0.5, min(3.0, deadline - time.monotonic())))
+            if not ok:
+                return False, f'remote: {why}'
+            time.sleep(self.flip_gap)
+            while time.monotonic() < deadline:
+                if self.ask_sdk(deadline):
+                    self.soft_armed = True    # holds until the next stand-up from passive
+                    return True, ''
+            return False, f'tidak kembali ke SDK (function_mode={self.function_mode})'
+        finally:
+            self.flipping = False
 
     def srv_sit(self, req, res):
         """Hook 'sit': REMOTE -> SDK, wait until still, then motor stop, so it lowers softly.
