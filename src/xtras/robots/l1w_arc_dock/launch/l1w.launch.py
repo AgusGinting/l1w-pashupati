@@ -19,9 +19,9 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value='l1w'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        # This L1W carries no RealSense: its node only kept failing and the health monitor
-        # reported its missing camera_info (true: start it, as l1w_bringup does by default).
-        DeclareLaunchArgument('use_camera', default_value='false'),
+        # The D435i for the low obstacles (as l1w_bringup does by default); false where none is
+        # fitted. On this L1W its USB link is flaky: some boots it does not enumerate at all.
+        DeclareLaunchArgument('use_camera', default_value='true'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(bringup),
             launch_arguments={

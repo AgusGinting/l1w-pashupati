@@ -31,12 +31,13 @@ health_monitor_node:
     system:
       max_load_per_cpu: 3.0 # ~2 per CPU is normal here with 45 % idle: many ROS threads wake together
     sensors:
-      # stack.yaml's list without the RealSense (not fitted on this L1W); the RTSP camera instead
+      # stack.yaml's list with the RTSP front camera instead of the RealSense colour stream
       topics:
         - /livox/lidar:5.0
         - /Odometry:8.0
         - /perception/sector_scan:5.0
         - /front_camera/camera_info:3.0:0 # ~4 fps arrive at max_fps 5 (jittered frames dropped)
+        - /camera/camera/depth/camera_info:5.0:0 # the D435i depth of the low obstacles
         - /{robot_ns}/odom:10.0
 
 rtsp_camera:
@@ -110,8 +111,6 @@ lidar_sector_node:
       height_min: 0.12
     memory:
       enabled: false
-    depth:
-      enabled: false # no RealSense on this L1W: the LiDAR alone
 
 video_stream_node: # the handheld WebRTC video
   ros__parameters:
