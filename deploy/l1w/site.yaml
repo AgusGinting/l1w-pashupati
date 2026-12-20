@@ -64,6 +64,11 @@ health_monitor_node:
         - /front_camera/camera_info:3.0:0 # ~4 fps arrive at max_fps 5 (jittered frames dropped)
         - /camera/camera/depth/camera_info:5.0:0 # the D435i depth of the low obstacles
         - /{robot_ns}/odom:10.0
+    degradation:
+      # stack.yaml's tf:*=0.5 minus front_camera_optical_frame->arc_dockbase: dock_support_node
+      # publishes that edge only while docking (docking_node times a stale tag out itself), and
+      # once it stops a stale edge halved the speed until the next restart. Leg frames are FL_*.
+      rules: ['sensor:/livox/lidar=0.5', 'sensor:/Odometry=0.5', 'tf:[!f]*=0.5', 'tf:f*->[!a]*=0.5']
 
 rtsp_camera:
   ros__parameters:
