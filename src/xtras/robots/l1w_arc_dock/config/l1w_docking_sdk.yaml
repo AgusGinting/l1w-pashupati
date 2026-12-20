@@ -19,7 +19,7 @@ docking_node:
     goal:
       # measured 2026-12-21 (~/dock_poses on the Jetson): standing pre-sit 0.684 m, seated on
       # the contacts 0.715 m; motor stop drops the body ~3 cm away from the tag.
-      distance: 0.725         # goal 0.685 sat at 0.674; seated_charging is 0.715 (+0.041)
+      distance: 0.745         # best seat (user, 06:05) 0.735; a prompt soft sit lands ~1 cm short of the stop
       lateral_offset: 0.0           # measured +0.004 standing, -0.000 seated
       yaw_offset_deg: -1.0          # seated -0.94 deg (standing reads sway +-2.7 deg)
       direction: forward
@@ -56,8 +56,8 @@ docking_node:
 dock_support_node:
   ros__parameters:
     still_threshold: 0.03            # stillness is not what makes it soft (05:39 soft after a 12 s timeout); short settle only
-    still_hold: 1.5               # 0.6 s let dog_task still drop hard (04:42)
-    still_timeout: 12.0             # then motor stop anyway (may drop hard)
+    still_hold: 0.5               # stillness is not needed for the soft stop; long waits let it creep
+    still_timeout: 3.0              # sit promptly at the dock (13-15 s standing crept ~5 cm, 06:02)
     bridge_host: 127.0.0.1
     bridge_port: 47220
     camera_frame: front_camera_optical_frame

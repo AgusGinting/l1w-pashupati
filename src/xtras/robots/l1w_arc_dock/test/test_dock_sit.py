@@ -51,3 +51,19 @@ def test_flip_never_back_reports_failure():
     ok, why = DockSupportNode.flip_to_sdk(dog, t0 + 6)
     assert not ok and 'remote' in why and dog.asks >= 2
     assert time.monotonic() - t0 < 7                   # bounded by the deadline
+
+
+def diag(**kv):
+    return NS(status=[NS(values=[NS(key=k, value=v) for k, v in kv.items()])])
+
+
+def test_soft_armed_lost_only_on_stand_from_passive():
+    from l1w_arc_dock.dock_support_node import DockSupportNode
+    dog = NS(function_mode=None, function_mode_t=0.0, control_mode=None, soft_armed=True)
+    for cm in ('move', 'sit_down', 'move'):            # crawl -> stand keeps it (04:40 soft)
+        DockSupportNode.on_diag(dog, diag(control_mode=cm, function_mode='sdk'))
+    assert dog.soft_armed and dog.function_mode == 'sdk'
+    DockSupportNode.on_diag(dog, diag(control_mode='emergency_stop'))
+    assert dog.soft_armed                               # sitting after the soft stop
+    DockSupportNode.on_diag(dog, diag(control_mode='stand_up'))
+    assert not dog.soft_armed                           # stand_up from passive (05:23 dropped)

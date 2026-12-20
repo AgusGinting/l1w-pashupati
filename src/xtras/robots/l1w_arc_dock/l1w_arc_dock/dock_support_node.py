@@ -36,6 +36,10 @@ from dharma_interfaces.msg import DockingStatus
 from l1w_arc_dock import dock_geometry as g
 
 S = DockingStatus
+# l1w_driver control_mode names (/l1w/diagnostics): crawl (sit_down) -> stand keeps the soft stop,
+# a stand-up from passive (emergency_stop) loses it (04:40 soft after crawl/stand; 05:23 dropped).
+# What a standing dog reports is not certain (stand_up/move/null), so 'not passive' counts as up.
+PASSIVE_CM = ('emergency_stop',)
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
 PERCEPTION_RESEND_S = 2.0  # while on: a restarted bridge picks perception up again
@@ -131,6 +135,9 @@ class DockSupportNode(Node):
         self.last_motion_t = time.monotonic()
         self.odom_seen = False
         self.function_mode, self.function_mode_t = None, 0.0
+        self.control_mode = None
+        self.soft_armed = False       # unknown at start: flip before the first sit
+        self.preflip = None
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -194,8 +201,27 @@ class DockSupportNode(Node):
     # ---------------------------------------------------------------- inputs
     def on_docking(self, msg):
         with self.lock:
-            self.dock_state = int(msg.state)
+            prev, self.dock_state = self.dock_state, int(msg.state)
             self.want_perception = self.dock_state in self.perception_states
+        # Flip REMOTE -> SDK once early in the approach, so the sit at the dock is immediate
+        # (standing 13-15 s at the dock for the flip + stillness let the robot creep ~5 cm).
+        if (self.dock_state in (S.SEARCHING, S.CENTERING) and prev != self.dock_state
+                and not self.soft_armed and self.control_mode is not None
+                and self.control_mode not in PASSIVE_CM):
+            self.start_preflip()
+
+    def start_preflip(self):
+        with self.lock:
+            if self.preflip is not None and self.preflip.is_alive():
+                return
+            self.preflip = threading.Thread(target=self.preflip_run, daemon=True)
+            self.preflip.start()
+
+    def preflip_run(self):
+        ok, why = self.flip_to_sdk(time.monotonic() + 12.0)
+        if not ok and self.function_mode != 'sdk':
+            self.ask_sdk(time.monotonic() + 3.0)          # never leave the dog in REMOTE
+        self.get_logger().info(f'dock pre-flip REMOTE->SDK: {"ok" if ok else why}')
 
     # ---------------------------------------------------------------- loop
     def tick(self):
@@ -281,6 +307,10 @@ class DockSupportNode(Node):
             for kv in st.values:
                 if kv.key == 'function_mode':
                     self.function_mode, self.function_mode_t = kv.value, time.monotonic()
+                elif kv.key == 'control_mode':
+                    if self.control_mode in PASSIVE_CM and kv.value not in PASSIVE_CM:
+                        self.soft_armed = False   # stood up from passive: soft stop lost
+                    self.control_mode = kv.value
 
     def trigger(self, cli, timeout=3.0):
         """Call a Trigger client from a callback thread within `timeout` s; (ok, message)."""
@@ -312,6 +342,7 @@ class DockSupportNode(Node):
         time.sleep(self.flip_gap)
         while time.monotonic() < deadline:
             if self.ask_sdk(deadline):
+                self.soft_armed = True    # holds until the next stand-up from passive
                 return True, ''
         return False, f'tidak kembali ke SDK (function_mode={self.function_mode})'
 
@@ -322,7 +353,12 @@ class DockSupportNode(Node):
         start = time.monotonic()
         deadline = start + self.sit_deadline
         stop_room = 3.5                                   # kept for the motor stop call
-        flipped, flip_why = self.flip_to_sdk(deadline - stop_room - self.still_hold - 1.0)
+        if self.preflip is not None:
+            self.preflip.join(timeout=max(0.0, deadline - stop_room - time.monotonic() - 2.0))
+        if self.soft_armed and self.function_mode == 'sdk':
+            flipped, flip_why = True, ''                  # flipped earlier (approach or before)
+        else:
+            flipped, flip_why = self.flip_to_sdk(deadline - stop_room - self.still_hold - 1.0)
         if not flipped and self.function_mode != 'sdk' and not self.ask_sdk(deadline - stop_room):
             # never e-stop from SDK while the dog is in REMOTE: it would be ignored
             res.success = False
