@@ -25,6 +25,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 
 from geometry_msgs.msg import TransformStamped
+from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -113,16 +114,22 @@ class DockSupportNode(Node):
         self.perception_states = set(p('perception_states', [1, 2, 3, 4, 5, 9]).value)
         self.power_timeout = float(p('power_timeout', 25.0).value)
         robot_ns = '/' + p('robot_ns', 'l1w').value.strip('/')
-        # dock_sit: dog_task only lowers the body softly on motor stop (CMD_EMERGENCY_STOP,
-        # ctrl_mode 0x33 for ~2 s) when CmdUnpacker::IsStationary() holds (stationary_thresh
-        # 0.02 in its config); a robot still swaying drops limp at once (0x12 -> 0x0).
+        # dock_sit: motor stop (CMD_EMERGENCY_STOP) lowers the body softly (ctrl_mode 0x33, ~2 s)
+        # only after the dog entered SDK mode from REMOTE while standing; once stood up from
+        # passive with CMD_STAND_UP (e.g. undock) it drops limp (0x12 -> 0x0). Tested 05:23/05:28:
+        # stand_up -> e-stop dropped; stand_up -> remote -> sdk -> e-stop was soft. So dock_sit
+        # flips REMOTE -> SDK first, then waits for stillness. A 1 s gap was too short for the flip
+        # back (sdk ignored, dog stayed REMOTE, SDK e-stop ignored there!), hence the verify loop.
         self.still_threshold = float(p('still_threshold', 0.012).value)
-        # 0.6 s was too short: 04:42/04:43 passed it yet dog_task still dropped hard
         self.still_hold = float(p('still_hold', 1.5).value)
         self.still_timeout = float(p('still_timeout', 12.0).value)
+        self.flip_gap = float(p('mode_flip_gap', 2.0).value)
+        self.sit_deadline = float(p('sit_deadline', 25.0).value)   # < docking hooks timeout 30
+        self.odom_topic = f'{robot_ns}/odom'
         self.recent = collections.deque()
         self.last_motion_t = time.monotonic()
         self.odom_seen = False
+        self.function_mode, self.function_mode_t = None, 0.0
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -145,9 +152,14 @@ class DockSupportNode(Node):
                             callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_power/off', self.srv_power_off,
                             callback_group=cb)
-        self.create_subscription(Odometry, f'{robot_ns}/odom', self.on_odom, 10, callback_group=cb)
+        self.cb = cb
+        self.create_subscription(DiagnosticArray, f'{robot_ns}/diagnostics', self.on_diag, 10,
+                                 callback_group=cb)
         self.stop_cli = self.create_client(
             Trigger, p('sit_service', f'{robot_ns}/emergency_stop').value, callback_group=cb)
+        self.remote_cli = self.create_client(Trigger, f'{robot_ns}/remote_control_right',
+                                             callback_group=cb)
+        self.sdk_cli = self.create_client(Trigger, f'{robot_ns}/control_right', callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_sit', self.srv_sit, callback_group=cb)
         self.create_timer(1.0 / rate, self.tick, callback_group=cb)
         self.get_logger().info(
@@ -254,31 +266,89 @@ class DockSupportNode(Node):
         rows = [r[1:] for r in list(self.recent) if now - r[0] <= window]
         return ' '.join(f'{max(c):.3f}' for c in zip(*rows)) if rows else 'no odom'
 
-    def srv_sit(self, req, res):
-        """Hook 'sit': wait until the robot is still, then motor stop, so it lowers softly."""
-        start = time.monotonic()
-        still = False
-        while time.monotonic() - start < self.still_timeout:
-            if self.odom_seen and time.monotonic() - self.last_motion_t >= self.still_hold:
-                still = True
-                break
-            time.sleep(0.05)
-        peaks = self.recent_peaks(self.still_hold)
-        if not self.stop_cli.wait_for_service(timeout_sec=2.0):
-            res.success, res.message = False, f'{self.stop_cli.srv_name} tidak tersedia'
-            return res
-        fut = self.stop_cli.call_async(Trigger.Request())
+    def on_diag(self, msg):
+        for st in msg.status:
+            for kv in st.values:
+                if kv.key == 'function_mode':
+                    self.function_mode, self.function_mode_t = kv.value, time.monotonic()
+
+    def trigger(self, cli, timeout=3.0):
+        """Call a Trigger client from a callback thread within `timeout` s; (ok, message)."""
+        t0 = time.monotonic()
+        if not cli.wait_for_service(timeout_sec=min(2.0, timeout)):
+            return False, f'{cli.srv_name} tidak tersedia'
+        fut = cli.call_async(Trigger.Request())
         done = threading.Event()
         fut.add_done_callback(lambda _: done.set())
-        if not done.wait(3.0) or fut.result() is None:
-            res.success, res.message = False, 'motor stop tidak dijawab'
+        if not done.wait(max(0.5, timeout - (time.monotonic() - t0))) or fut.result() is None:
+            return False, f'{cli.srv_name} tidak dijawab'
+        return fut.result().success, fut.result().message
+
+    def ask_sdk(self, deadline):
+        """Send control_right once and wait (diagnostics are 1 Hz) for function_mode 'sdk'."""
+        asked = time.monotonic()
+        self.trigger(self.sdk_cli, max(0.5, min(2.0, deadline - asked)))
+        while time.monotonic() < min(asked + 2.5, deadline):
+            if self.function_mode_t > asked + 0.2 and self.function_mode == 'sdk':
+                return True
+            time.sleep(0.1)
+        return False
+
+    def flip_to_sdk(self, deadline):
+        """REMOTE -> SDK so the next motor stop lowers softly; must end in SDK (verified)."""
+        ok, why = self.trigger(self.remote_cli, max(0.5, min(3.0, deadline - time.monotonic())))
+        if not ok:
+            return False, f'remote: {why}'
+        time.sleep(self.flip_gap)
+        while time.monotonic() < deadline:
+            if self.ask_sdk(deadline):
+                return True, ''
+        return False, f'tidak kembali ke SDK (function_mode={self.function_mode})'
+
+    def srv_sit(self, req, res):
+        """Hook 'sit': REMOTE -> SDK, wait until still, then motor stop, so it lowers softly.
+
+        Bounded by sit_deadline (< the docking hooks timeout): nothing is sent after it."""
+        start = time.monotonic()
+        deadline = start + self.sit_deadline
+        stop_room = 3.5                                   # kept for the motor stop call
+        flipped, flip_why = self.flip_to_sdk(deadline - stop_room - self.still_hold - 1.0)
+        if not flipped and self.function_mode != 'sdk' and not self.ask_sdk(deadline - stop_room):
+            # never e-stop from SDK while the dog is in REMOTE: it would be ignored
+            res.success = False
+            res.message = (f'dock_sit dibatalkan: {flip_why}; robot masih berdiri di mode REMOTE, '
+                           f'Stop motor dari app TIDAK bekerja: pindahkan ke SDK')
+            self.get_logger().error(f'dock_sit: {res.message}')
+            return res
+        self.recent.clear()
+        still_start = time.monotonic()
+        self.odom_seen, self.last_motion_t = False, still_start
+        still_end = min(still_start + self.still_timeout, deadline - stop_room)
+        sub = self.create_subscription(Odometry, self.odom_topic, self.on_odom, 10,
+                                       callback_group=self.cb)
+        still = False
+        try:
+            while time.monotonic() < still_end:
+                if self.odom_seen and time.monotonic() - self.last_motion_t >= self.still_hold:
+                    still = True
+                    break
+                time.sleep(0.05)
+            peaks = self.recent_peaks(self.still_hold)
+        finally:
+            self.destroy_subscription(sub)   # odom at 50 Hz in Python costs CPU; only while sitting
+        ok, why = self.trigger(self.stop_cli, max(0.5, deadline - time.monotonic()))
+        if not ok and why.endswith(('tidak tersedia', 'tidak dijawab')):
+            res.success, res.message = False, f'motor stop gagal: {why}'
+            self.get_logger().error(f'dock_sit: {res.message}')
             return res
         waited = time.monotonic() - start
-        res.success = fut.result().success
+        res.success = ok
         res.message = (f'motor stop setelah menunggu {waited:.1f} dtk (diam {self.still_hold:.1f} dtk)'
                        if still else
-                       f'motor stop: robot tidak diam dalam {self.still_timeout:.0f} dtk, '
+                       f'motor stop: robot tidak diam dalam {still_end - still_start:.0f} dtk, '
                        f'turun mungkin tidak halus')
+        if not flipped:
+            res.message += f'; pindah REMOTE->SDK gagal ({flip_why}), turun mungkin tidak halus'
         self.get_logger().info(f'dock_sit: {res.message}; peak vx vy wx wy wz over '
                                f'{self.still_hold:.1f} s: {peaks}')
         return res
