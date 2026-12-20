@@ -41,6 +41,16 @@ accepts y +-0.8 m, yaw +-30 deg).
 
 `/l1w/charge_state` (String, latched) follows it: idle | docking | charging | undocking | error.
 
+`charging` (and DOCKED vs CHARGING) comes from the battery, not from the dock alone: the dock can
+report CHARGING with its pins energised while the battery's BMS keeps its charge MOS off and
+draws nothing. `charging=true` only while `/l1w/battery` current > `charge_current_min` (0.1 A,
+held `charge_hold` 5 s). Messages: "di dock, mengisi" | "di dock, menunggu arus pengisian"
+(first `charge_grace` 15 s) | "di dock, dock ON tapi baterai tidak menerima arus". Without a
+battery topic the dock state is used.
+
+The first `/control/status` after (re)start is only a baseline: an e-stop already latched then
+does not stop ARC under a robot that is sitting on the dock.
+
 ## Run
 
 - `arc_bridge`: `systemd/l1w-arc-bridge.service` (own unit, vendor RMW, independent of

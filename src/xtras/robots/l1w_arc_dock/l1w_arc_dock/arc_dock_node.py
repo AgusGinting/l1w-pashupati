@@ -26,6 +26,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from diagnostic_msgs.msg import DiagnosticArray
+from sensor_msgs.msg import BatteryState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from dharma_interfaces.msg import ControlStatus, DockingStatus
@@ -57,6 +58,24 @@ def docking_state(phase, arc_id, charging, resuming, op=None):
         # ARC waits ~3 s in STANDBY before COARSE: the tag is being looked for.
         return ARC_TO_DOCKING.get(arc_id, S.SEARCHING)
     return S.IDLE
+
+
+def charging_status(dock_on, battery_seen, since_current, since_dock_on, hold, grace):
+    """(charging, message) while sitting on the dock. Pure, so it is unit tested.
+
+    dock_on: the dock reports CHARGING (pins energised). That alone is not charging: a
+    battery whose BMS keeps its charge MOS off draws nothing, so the battery current is
+    the truth; with no battery topic at all, fall back to the dock.
+    """
+    if not dock_on:
+        return False, 'di dock'
+    if not battery_seen:
+        return True, 'di dock, mengisi'
+    if since_current is not None and since_current < hold:
+        return True, 'di dock, mengisi'
+    if since_dock_on is not None and since_dock_on < grace:
+        return False, 'di dock, menunggu arus pengisian'
+    return False, 'di dock, dock ON tapi baterai tidak menerima arus'
 
 
 def charge_state(state):
@@ -109,6 +128,13 @@ class ArcDockNode(Node):
         self.abort_timeout = p('abort_timeout', 15.0).value
         self.handback_timeout = p('handback_timeout', 10.0).value
         self.handback_failed = False  # last run ended but the SDK never got control back
+        self.charge_min_a = p('charge_current_min', 0.1).value
+        self.charge_hold = p('charge_hold', 5.0).value
+        self.charge_grace = p('charge_grace', 15.0).value
+        self.battery_seen = False
+        self.last_current_t = None     # last battery sample above charge_current_min
+        self.dock_on_t = None          # when the dock started reporting CHARGING
+        self.control_seen = False      # first /control/status is a baseline, not an edge
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -128,6 +154,10 @@ class ArcDockNode(Node):
                                  self.on_diag, 10, callback_group=cb)
         self.create_subscription(ControlStatus, '/control/status', self.on_control,
                                  LATCHED, callback_group=cb)
+        # Best effort matches both a reliable and a best-effort battery publisher.
+        self.create_subscription(
+            BatteryState, f'{robot_ns}/battery', self.on_battery,
+            QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT), callback_group=cb)
         self.status_pub = self.create_publisher(DockingStatus, 'docking/status', LATCHED)
         self.charge_pub = self.create_publisher(
             String, p('charge_state_topic', f'{robot_ns}/charge_state').value, LATCHED)
@@ -149,7 +179,17 @@ class ArcDockNode(Node):
                         self.mode_event.notify_all()
                     return
 
+    def on_battery(self, msg):
+        self.battery_seen = True
+        if msg.current > self.charge_min_a:
+            self.last_current_t = time.monotonic()
+
     def on_control(self, msg):
+        if not self.control_seen:
+            # Latched state at (re)start: an e-stop already engaged is not a new press, and
+            # acting on it would stop ARC under a robot that is sitting on the dock charging.
+            self.control_seen, self.estop = True, msg.estop
+            return
         rising = msg.estop and not self.estop
         self.estop = msg.estop
         arc_busy = self.status.get('arc_state_id') not in (0, None)
@@ -313,6 +353,16 @@ class ArcDockNode(Node):
             phase = 'failed' if now - self.offline_since > OFFLINE_FAIL_S else self.last_phase
             st.setdefault('error', 'ARC tidak terhubung')
         self.last_phase = phase
+        dock_on = bool(st.get('charging'))   # dock_state CHARGING: pins energised
+        if not dock_on:
+            self.dock_on_t = None
+        elif self.dock_on_t is None:
+            self.dock_on_t = now
+        charging, charge_msg = charging_status(
+            dock_on, self.battery_seen,
+            now - self.last_current_t if self.last_current_t else None,
+            now - self.dock_on_t if self.dock_on_t else None,
+            self.charge_hold, self.charge_grace)
         with self.lock:
             self.status = st
             op = self.op
@@ -320,11 +370,10 @@ class ArcDockNode(Node):
             if end_run:
                 final = ('undock selesai' if phase == 'done'
                          else f'gagal: {st.get("error") or st.get("reason") or phase}')
-            elif op == 'dock' and phase == 'charging':
-                self.op = None
+            # op stays 'dock' while CHARGING: ARC can still leave CHARGING on its own
+            # (T19 charging fault -> back off the dock), and that end must hand control back.
             if phase == 'charging' and not self.resuming:
-                # Follows the dock live: power comes a few seconds after CHARGING starts.
-                self.message = 'di dock, mengisi' if st.get('charging') else 'di dock'
+                self.message = charge_msg
         if end_run:
             # The run ended: hand control back before reporting IDLE/FAILED.
             self.start_handback(final)
@@ -333,11 +382,10 @@ class ArcDockNode(Node):
         if not st.get('online') and not op and not resuming:
             phase = 'idle'          # ARC down while nothing runs is not a docking failure
             message = 'ARC tidak terhubung'
-        state = docking_state(phase, st.get('arc_state_id'), bool(st.get('charging')), resuming,
-                              st.get('op'))
+        state = docking_state(phase, st.get('arc_state_id'), charging, resuming, st.get('op'))
         if self.handback_failed and not resuming and state == S.IDLE:
             state = S.FAILED        # ARC is done but the robot is still not back in SDK control
-        self.publish(state, bool(st.get('charging')), message)
+        self.publish(state, charging, message)
 
     def publish(self, state, charging, message):
         key = (state, charging, message)

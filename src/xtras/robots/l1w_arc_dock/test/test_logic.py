@@ -24,6 +24,15 @@ def test_docking_state_mapping():
     assert docking_state('done', 0, False, True) == S.UNDOCKING        # control going back
     assert docking_state('done', 0, False, False) == S.IDLE
     assert charge_state(S.DOCKED) == 'charging'
+    # charging = battery current, not the dock alone (old battery: BMS kept its charge MOS off)
+    from l1w_arc_dock.arc_dock_node import charging_status
+    hold, grace = 5.0, 15.0
+    assert charging_status(False, True, 1.0, None, hold, grace) == (False, 'di dock')
+    assert charging_status(True, False, None, 30.0, hold, grace)[0] is True     # no battery topic
+    assert charging_status(True, True, 1.0, 30.0, hold, grace) == (True, 'di dock, mengisi')
+    assert charging_status(True, True, None, 3.0, hold, grace)[1] == 'di dock, menunggu arus pengisian'
+    c, m = charging_status(True, True, 40.0, 60.0, hold, grace)
+    assert c is False and 'tidak menerima arus' in m
     assert charge_state(S.FAILED) == 'error'
     assert charge_state(S.APPROACHING) == 'docking'
     assert charge_state(S.IDLE) == 'idle'
