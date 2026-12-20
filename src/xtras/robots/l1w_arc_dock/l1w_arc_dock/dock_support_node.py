@@ -13,6 +13,7 @@ It never commands motion or control right, and sends ARC nothing but perception 
 """
 import collections
 import json
+import math
 import socket
 import threading
 import time
@@ -111,7 +112,7 @@ class DockSupportNode(Node):
         self.T_vbase_cam = g.from_rows(p('T_vbase_cam', g.T_VBASE_CAM).value)
         T_tag_dockbase = g.from_rows(p('T_tag_dockbase', g.T_TAG_DOCKBASE).value)
         rate = float(p('poll_rate', 20.0).value)
-        self.perception_states = set(p('perception_states', [1, 2, 3, 4, 5, 9]).value)
+        self.perception_states = set(p('perception_states', [1, 2, 3, 4, 5, 6, 9]).value)
         self.power_timeout = float(p('power_timeout', 25.0).value)
         robot_ns = '/' + p('robot_ns', 'l1w').value.strip('/')
         # dock_sit: motor stop (CMD_EMERGENCY_STOP) lowers the body softly (ctrl_mode 0x33, ~2 s)
@@ -139,6 +140,7 @@ class DockSupportNode(Node):
         self.sent_perception, self.sent_at = None, 0.0
         self.last_charge = None
         self.last_stamp_ns = None
+        self.last_pose = None
 
         self.tf = TransformBroadcaster(self)
         static = StaticTransformBroadcaster(self)
@@ -211,6 +213,7 @@ class DockSupportNode(Node):
         pose = per.get('pose')
         if per.get('fresh') and pose and per.get('stamp_ns') != self.last_stamp_ns:
             self.last_stamp_ns = per.get('stamp_ns')  # one TF per detection, not per poll
+            self.last_pose = (pose, time.monotonic())
             try:
                 T_vbase_dockbase = g.from_xyz_quat(
                     pose['x'], pose['y'], pose['z'], pose['qx'], pose['qy'], pose['qz'], pose['qw'])
@@ -359,7 +362,20 @@ class DockSupportNode(Node):
                                f'{self.still_hold:.1f} s: {peaks}')
         return res
 
+    def seated_pose_text(self):
+        """The robot sits now: last dockbase pose in vendor baselink, as a seated tag distance.
+
+        Calibrated on two seats: vendor x -0.0068 = 0.7148 m (charges), -0.0468 = 0.6741 (no contact)."""
+        if self.last_pose is None:
+            return 'pose duduk: tidak ada data perception'
+        pose, t = self.last_pose
+        yaw = math.degrees(2 * math.atan2(pose.get('qz', 0.0), pose.get('qw', 1.0)))
+        return (f'pose duduk: jarak ~{0.7148 + pose["x"] + 0.0068:.3f} m (target 0.715), '
+                f'vendor x {pose["x"]:+.4f} y {pose["y"]:+.4f} yaw {yaw:+.2f} deg, '
+                f'umur {time.monotonic() - t:.1f} s')
+
     def srv_power_on(self, req, res):
+        self.get_logger().info(f'dock_power/on: {self.seated_pose_text()}')
         ok, why = self.run_power('power_on', 'on')
         res.success, res.message = ok, 'dock ON, mengisi' if ok else f'dock gagal ON: {why}'
         self.get_logger().info(f'dock_power/on: {res.message}')

@@ -75,6 +75,6 @@ dock_support_node:
                      0.0, 0.0, 0.0, 1.0]
     poll_rate: 20.0
     docking_status_topic: /docking/status
-    perception_states: [1, 2, 3, 4, 5, 9]  # SEARCHING..BACKING_OFF, UNDOCKING
+    perception_states: [1, 2, 3, 4, 5, 6, 9]  # SEARCHING..BACKING_OFF, SITTING (logs the seated pose), UNDOCKING
     power_timeout: 25.0
     robot_ns: l1w
