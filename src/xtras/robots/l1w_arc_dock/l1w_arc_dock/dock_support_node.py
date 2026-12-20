@@ -241,10 +241,11 @@ class DockSupportNode(Node):
             power = st.get('power')
             if power == target:
                 return True, ''
-            # Off with no contact: the dock never powered. Failing here kept docking_node
-            # 'seated' after a missed sit: undock stopped at stop_charge, dock said undock first.
-            if target == 'off' and st.get('error') == 'NO_CONTACT':
-                return True, 'no contact: nothing to switch off'
+            # Off with no contact or no power: the dock never powered. Failing here kept
+            # docking_node 'seated' after a missed sit: undock stopped at stop_charge, dock said
+            # undock first (NO_CONTACT 04:13, NO_POWER 05:42).
+            if target == 'off' and st.get('error') in ('NO_CONTACT', 'NO_POWER'):
+                return True, f"{st.get('error')}: nothing to switch off"
             if power in failed:
                 return False, reason_text(st)
             time.sleep(0.2)
