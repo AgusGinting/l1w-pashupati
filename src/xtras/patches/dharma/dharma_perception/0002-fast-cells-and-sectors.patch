@@ -1,0 +1,466 @@
+diff --git a/dharma_perception/core/config.py b/dharma_perception/core/config.py
+index 73d37d3..2def05f 100644
+--- a/dharma_perception/core/config.py
++++ b/dharma_perception/core/config.py
+@@ -248,27 +248,13 @@ class DepthConfig:
+ class IgnoreConfig:
+     """A dock the robot walks onto: its points are no obstacle while its tag is in view."""
+ 
+-    frame: str = param(
+-        '', live=False, doc='TF frame of the dock tag (fresh only while docking); empty: off'
+-    )
+-    normal_axis: str = param(
+-        'z', choices=('x', 'y', 'z'), live=False, doc='tag axis along the plate normal'
+-    )
+-    near: float = param(
+-        0.1, min=0.0, max=5.0, unit='m', live=False, doc='box start along the normal from the tag'
+-    )
+-    far: float = param(
+-        1.0, min=0.0, max=5.0, unit='m', live=False, doc='box end along the normal from the tag'
+-    )
+-    half_width: float = param(
+-        0.25, min=0.0, max=5.0, unit='m', live=False, doc='box half width across the normal'
+-    )
+-    height_max: float = param(
+-        0.3, min=0.0, max=3.0, unit='m', live=False, doc='taller points in the box stay obstacles'
+-    )
+-    max_age_sec: float = param(
+-        0.5, min=0.05, max=5.0, unit='s', live=False, doc='an older tag TF: nothing is dropped'
+-    )
++    frame: str = param('', live=False, doc='dock tag TF frame (fresh while docking); empty: off')
++    normal_axis: str = param('z', choices=('x', 'y', 'z'), live=False, doc='plate normal axis')
++    near: float = param(0.1, min=0.0, max=5.0, unit='m', live=False, doc='box start from the tag')
++    far: float = param(1.0, min=0.0, max=5.0, unit='m', live=False, doc='box end from the tag')
++    half_width: float = param(0.25, min=0.0, max=5.0, unit='m', live=False, doc='box half width')
++    height_max: float = param(0.3, min=0.0, max=3.0, unit='m', live=False, doc='taller: kept')
++    max_age_sec: float = param(0.5, min=0.05, max=5.0, unit='s', live=False, doc='older: no mask')
+ 
+     def validate(self) -> list[str]:
+         """Return cross-field problems."""
+diff --git a/dharma_perception/core/depth.py b/dharma_perception/core/depth.py
+index 2cecda6..35c1301 100644
+--- a/dharma_perception/core/depth.py
++++ b/dharma_perception/core/depth.py
+@@ -8,7 +8,7 @@ import math
+ import numpy as np
+ 
+ from dharma_perception.core.config import PerceptionConfig
+-from dharma_perception.core.filtering import Obstacles, level, self_mask
++from dharma_perception.core.filtering import Obstacles, level, packed_cells, self_mask
+ from dharma_utils.math import transform_points
+ from dharma_utils.robot import RobotProfile
+ 
+@@ -18,6 +18,7 @@ FLOOR_MIN_POINTS = 100
+ FLOOR_MIN_SPREAD = 0.1  # m: floor points spread less than this across: a line, not a floor
+ CONFIRM_MAX_GAP_SEC = 0.5  # an older previous cloud confirms nothing (the motion is unknown)
+ GRID_MARGIN = 1.0  # m beyond range_max around base_link: the camera's offset from it
++BINCOUNT_CELLS = 1 << 16  # dense(): cells counted by np.bincount beyond 4 per point
+ 
+ 
+ @dataclass(frozen=True)
+@@ -79,7 +80,13 @@ def dense(xy: np.ndarray, cell: float, min_points: int) -> np.ndarray:
+     if min_points <= 1 or not len(xy):
+         return np.ones(len(xy), dtype=bool)
+     keys = np.floor(xy / cell).astype(np.int64)
+-    _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
++    packed = packed_cells(keys)  # one int per cell: no slow row-wise np.unique
++    if packed is None:
++        _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
++        return counts[inverse.reshape(-1)] >= min_points
++    if packed.max() < 4 * len(packed) + BINCOUNT_CELLS:  # a small grid: count without sorting
++        return np.bincount(packed)[packed] >= min_points
++    _, inverse, counts = np.unique(packed, return_inverse=True, return_counts=True)
+     return counts[inverse.reshape(-1)] >= min_points
+ 
+ 
+diff --git a/dharma_perception/core/filtering.py b/dharma_perception/core/filtering.py
+index d9af3bb..e03a67f 100644
+--- a/dharma_perception/core/filtering.py
++++ b/dharma_perception/core/filtering.py
+@@ -35,11 +35,9 @@ TAG_AXES = {'x': 0, 'y': 1, 'z': 2}
+ 
+ 
+ def dock_mask(xy: np.ndarray, height: np.ndarray, tag_in_base: np.ndarray, config) -> np.ndarray:
+-    """Return True for obstacle points on the dock the robot walks onto (config: ignore.*).
+-
+-    The box runs along the tag normal toward the robot, from near to far, half_width either side,
+-    up to height_max above the floor: a leg or anything taller in it is still an obstacle.
+-    """
++    """Return True for obstacle points on the dock the robot walks onto (config: ignore.*)."""
++    # The box runs along the tag normal toward the robot, near..far, half_width either side, up
++    # to height_max above the floor: a leg or anything taller in it is still an obstacle.
+     xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+     height = np.asarray(height, dtype=float).reshape(-1)
+     m = np.asarray(tag_in_base, dtype=float)
+@@ -58,6 +56,21 @@ def dock_mask(xy: np.ndarray, height: np.ndarray, tag_in_base: np.ndarray, confi
+     return inside & (height <= config.height_max)
+ 
+ 
++PACK_LIMIT = 1 << 62  # cells a packed key may span: products and sums stay within int64
++
++
++def packed_cells(keys: np.ndarray) -> np.ndarray | None:
++    """Return one int64 per (N, 2) int64 cell, sorting as the rows do; None: too wide a span."""
++    if not len(keys):
++        return np.empty(0, dtype=np.int64)
++    i, j = keys[:, 0], keys[:, 1]
++    i_min, j_min = int(i.min()), int(j.min())
++    width = int(j.max()) - j_min + 1  # Python ints: no overflow in the span check
++    if (int(i.max()) - i_min + 1) * width > PACK_LIMIT:
++        return None
++    return (i - np.int64(i_min)) * np.int64(width) + (j - np.int64(j_min))
++
++
+ def ground_offsets(xy: np.ndarray, heights: np.ndarray, cell: float, max_step: float):
+     """Return the local floor height under every point (0 where the floor is not seen)."""
+     xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+diff --git a/dharma_perception/core/memory.py b/dharma_perception/core/memory.py
+index 0511ecd..e68d5dc 100644
+--- a/dharma_perception/core/memory.py
++++ b/dharma_perception/core/memory.py
+@@ -3,10 +3,12 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from itertools import repeat
+ import math
+ 
+ import numpy as np
+ 
++from dharma_perception.core.filtering import packed_cells
+ from dharma_utils.math import Pose2D
+ 
+ 
+@@ -49,6 +51,22 @@ class NearField:
+         return max(0.0, (self.sensor_height - height) / math.tan(self.descent))
+ 
+ 
++def cell_tops(keys: np.ndarray, height: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    """Return the distinct (N, 2) int64 cells in row order and the top height in each."""
++    if not len(keys):
++        return keys.reshape(0, 2), np.empty(0)
++    packed = packed_cells(keys)
++    if packed is None:
++        unique, inverse = np.unique(keys, axis=0, return_inverse=True)
++        top = np.full(len(unique), -np.inf)
++        np.maximum.at(top, inverse.reshape(-1), height)
++        return unique, top
++    order = np.argsort(packed, kind='mergesort')  # stable: cell by cell, points in their order
++    packed = packed[order]
++    starts = np.flatnonzero(np.concatenate(([True], packed[1:] != packed[:-1])))
++    return keys[order[starts]], np.maximum.reduceat(height[order], starts)
++
++
+ class ObstacleMemory:
+     """Obstacle cells in odom: time last seen and the top height of the obstacle in the cell."""
+ 
+@@ -73,11 +91,9 @@ class ObstacleMemory:
+         near = np.hypot(xy[:, 0], xy[:, 1]) <= self.radius
+         if near.any():
+             keys = np.floor(odom_base.apply(xy[near]) / self.resolution).astype(np.int64)
+-            unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+-            top = np.full(len(unique), -np.inf)
+-            np.maximum.at(top, inverse.reshape(-1), height[near])
+-            for (i, j), h in zip(unique.tolist(), top.tolist()):  # same length
+-                self._cells[(i, j)] = (now, h)
++            unique, top = cell_tops(keys, height[near])
++            cells = zip(unique[:, 0].tolist(), unique[:, 1].tolist())
++            self._cells.update(zip(cells, zip(repeat(now), top.tolist())))  # in row order
+         self._expire(now)
+ 
+     def points(self, odom_base: Pose2D, now: float) -> tuple[np.ndarray, np.ndarray]:
+diff --git a/dharma_perception/core/pipeline.py b/dharma_perception/core/pipeline.py
+index c4e3d91..7ed6952 100644
+--- a/dharma_perception/core/pipeline.py
++++ b/dharma_perception/core/pipeline.py
+@@ -13,7 +13,7 @@ from dharma_perception.core.depth import DepthCloud
+ from dharma_perception.core.filtering import Obstacles, dock_mask, obstacle_points, self_mask
+ from dharma_perception.core.livox import noise_mask
+ from dharma_perception.core.memory import NearField, ObstacleMemory
+-from dharma_perception.core.sectors import SectorLayout, kth_ranges
++from dharma_perception.core.sectors import SectorLayout, kth_located, kth_ranges
+ from dharma_utils.math import Pose2D, transform_points
+ from dharma_utils.robot import RobotProfile
+ 
+@@ -123,11 +123,11 @@ class SectorPipeline:
+     def _safety(self, obstacles: Obstacles) -> tuple[np.ndarray, Obstacles]:
+         """Return the safety ranges and the obstacle points in sectors confirmed by k points."""
+         k = self.config.safety.k
+-        rows, idx, _ = self.safety.locate(obstacles.xy)
++        rows, idx, r = self.safety.locate(obstacles.xy)
+         counts = np.bincount(idx, minlength=self.safety.num_sectors)
+         keep = rows[counts[idx] >= k]
+         confirmed = Obstacles(obstacles.xy[keep], obstacles.height[keep])
+-        return kth_ranges(self.safety, obstacles.xy, k), confirmed
++        return kth_located(self.safety, idx, r, k), confirmed  # located once
+ 
+     def _remember(
+         self, frame: Frame, confirmed: Obstacles, depth: DepthCloud | None, seen: Obstacles
+diff --git a/dharma_perception/core/sectors.py b/dharma_perception/core/sectors.py
+index 310194a..56069fc 100644
+--- a/dharma_perception/core/sectors.py
++++ b/dharma_perception/core/sectors.py
+@@ -53,23 +53,34 @@ class SectorLayout:
+         """Return (input rows, sector index, range) of the points inside sectors and limits."""
+         xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+         r = np.hypot(xy[:, 0], xy[:, 1])
++        rows = np.flatnonzero((r >= self.range_min) & (r <= self.range_max))
++        if len(rows) < len(r):  # the angles of the points within the range limits only
++            xy, r = xy[rows], r[rows]
+         # counter-clockwise from angle_min in [0, 2 pi): any angle_min, any fov up to 360 deg
+         rel = np.mod(np.arctan2(xy[:, 1], xy[:, 0]) - self.angle_min, FULL_CIRCLE)
+-        valid = (rel >= 0.0) & (rel < self.fov) & (r >= self.range_min) & (r <= self.range_max)
++        valid = (rel >= 0.0) & (rel < self.fov)
+         idx = np.minimum((rel[valid] / self.increment).astype(np.int64), self.num_sectors - 1)
+-        return np.flatnonzero(valid), idx, r[valid]
++        return rows[valid], idx, r[valid]
+ 
+ 
+ def kth_ranges(layout: SectorLayout, xy: np.ndarray, k: int = 1) -> np.ndarray:
+     """Return the k-th nearest range per sector; range_max with fewer than k points."""
+-    ranges = layout.free()
+     _, idx, r = layout.locate(xy)
++    return kth_located(layout, idx, r, k)
++
++
++def kth_located(layout: SectorLayout, idx: np.ndarray, r: np.ndarray, k: int) -> np.ndarray:
++    """Return kth_ranges() of points already located (their sector index and range)."""
++    ranges = layout.free()
+     if r.size < k:
+         return ranges
+-    order = np.lexsort((r, idx))
+-    idx, r = idx[order], r[order]
++    # float32 rounding keeps the order, and a range >= 0 sorts as its bits: one int64 sort
++    # by (sector, range) picks the same float32 as sorting the float64 ranges would
++    key = (idx << 32) | r.astype(np.float32).view(np.uint32).astype(np.int64)
++    key.sort()
+     counts = np.bincount(idx, minlength=layout.num_sectors)
+     starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+     hit = counts >= k
+-    ranges[hit] = r[starts[hit] + k - 1].astype(np.float32)
++    bits = (key[starts[hit] + k - 1] & 0xFFFFFFFF).astype(np.uint32)
++    ranges[hit] = bits.view(np.float32)
+     return ranges
+diff --git a/test/unit/test_fast_paths.py b/test/unit/test_fast_paths.py
+new file mode 100644
+index 0000000..fe9c4cb
+--- /dev/null
++++ b/test/unit/test_fast_paths.py
+@@ -0,0 +1,217 @@
++"""The fast cell and sector paths give exactly what the original implementations gave."""
++
++from __future__ import annotations
++
++import math
++
++import numpy as np
++import pytest
++
++from dharma_perception.core.depth import dense
++from dharma_perception.core.filtering import packed_cells
++from dharma_perception.core.memory import NearField, ObstacleMemory, cell_tops
++from dharma_perception.core.sectors import SectorLayout, kth_located, kth_ranges
++from dharma_utils.math import Pose2D, default_rng
++
++FULL_CIRCLE = 2.0 * math.pi
++
++
++# --- the original implementations (before the fast paths), the reference --------------------
++
++
++def old_dense(xy, cell, min_points):
++    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
++    if min_points <= 1 or not len(xy):
++        return np.ones(len(xy), dtype=bool)
++    keys = np.floor(xy / cell).astype(np.int64)
++    _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
++    return counts[inverse.reshape(-1)] >= min_points
++
++
++def old_cell_tops(keys, height):
++    unique, inverse = np.unique(keys, axis=0, return_inverse=True)
++    top = np.full(len(unique), -np.inf)
++    np.maximum.at(top, inverse.reshape(-1), height)
++    return unique, top
++
++
++class OldMemory(ObstacleMemory):
++    def update(self, odom_base, xy, height, now):
++        xy = np.asarray(xy, dtype=float).reshape(-1, 2)
++        height = np.asarray(height, dtype=float).reshape(-1)
++        near = np.hypot(xy[:, 0], xy[:, 1]) <= self.radius
++        if near.any():
++            keys = np.floor(odom_base.apply(xy[near]) / self.resolution).astype(np.int64)
++            unique, inverse = np.unique(keys, axis=0, return_inverse=True)
++            top = np.full(len(unique), -np.inf)
++            np.maximum.at(top, inverse.reshape(-1), height[near])
++            for (i, j), h in zip(unique.tolist(), top.tolist()):  # same length
++                self._cells[(i, j)] = (now, h)
++        self._expire(now)
++
++
++def old_locate(layout, xy):
++    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
++    r = np.hypot(xy[:, 0], xy[:, 1])
++    rel = np.mod(np.arctan2(xy[:, 1], xy[:, 0]) - layout.angle_min, FULL_CIRCLE)
++    valid = (rel >= 0.0) & (rel < layout.fov) & (r >= layout.range_min) & (r <= layout.range_max)
++    idx = np.minimum((rel[valid] / layout.increment).astype(np.int64), layout.num_sectors - 1)
++    return np.flatnonzero(valid), idx, r[valid]
++
++
++def old_kth_ranges(layout, xy, k=1):
++    ranges = layout.free()
++    _, idx, r = old_locate(layout, xy)
++    if r.size < k:
++        return ranges
++    order = np.lexsort((r, idx))
++    idx, r = idx[order], r[order]
++    counts = np.bincount(idx, minlength=layout.num_sectors)
++    starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
++    hit = counts >= k
++    ranges[hit] = r[starts[hit] + k - 1].astype(np.float32)
++    return ranges
++
++
++# --- inputs -----------------------------------------------------------------------------------
++
++
++def clouds(seed=7):
++    """Yield (N, 2) clouds: random, clustered, duplicated, negative, huge, empty, odd layouts."""
++    rng = default_rng(seed)
++    yield np.empty((0, 2))
++    yield np.array([[0.3, -0.2]])
++    yield np.array([[-0.01, -0.01]])
++    yield np.zeros((5, 2))
++    yield np.array([[0.05, 0.05], [0.05, 0.05], [-0.05, 0.05], [0.049999, 0.05]])
++    yield np.array([[1e15, -1e15], [-1e15, 1e15], [1e15, -1e15], [0.0, 0.0]])  # unpackable
++    yield np.array([[2e3, 0.0], [-2e3, 0.0], [0.0, 2e3], [2e3, 0.0]])  # np.unique, no bincount
++    for n in (1, 2, 3, 10, 100, 1000, 17500):
++        yield rng.uniform(-4.0, 4.0, (n, 2))
++        yield np.round(rng.normal(0.0, 1.0, (n, 2)), 2)  # many points on cell edges
++        yield rng.uniform(-3.0, 3.0, (n, 2))[rng.integers(0, max(1, n // 4), n)]  # duplicates
++        yield rng.uniform(-200.0, 50.0, (n, 2))
++        yield rng.uniform(-6.0, 6.0, (n, 3))[:, :2]  # a strided view, as leveled[:, :2]
++    xy = rng.uniform(-4.0, 4.0, (500, 2))
++    xy[::7] = np.nan
++    xy[3::11, 0] = np.inf
++    xy[5::13, 1] = -np.inf
++    yield xy  # nan / inf: the int64 cast is platform-defined, the same for both
++
++
++def test_packed_cells_sort_as_rows():
++    rng = default_rng(3)
++    for n in (1, 2, 50, 5000):
++        keys = rng.integers(-1000, 1000, (n, 2))
++        packed = packed_cells(keys)
++        order = np.argsort(packed, kind='mergesort')
++        assert np.array_equal(order, np.lexsort((keys[:, 1], keys[:, 0])))
++        assert len(np.unique(packed)) == len(np.unique(keys, axis=0))
++    big = np.array([[-(2**62), 0], [2**62, 0]], dtype=np.int64)
++    assert packed_cells(big) is None
++    assert packed_cells(np.array([[np.iinfo(np.int64).min, 0], [0, 0]])) is None
++    assert packed_cells(np.empty((0, 2), dtype=np.int64)).shape == (0,)
++
++
++@pytest.mark.parametrize('cell', [0.05, 0.1, 0.013, 1.0])
++@pytest.mark.parametrize('min_points', [0, 1, 2, 4, 9])
++def test_dense_same_as_original(cell, min_points):
++    with np.errstate(invalid='ignore'):
++        for xy in clouds():
++            new, old = dense(xy, cell, min_points), old_dense(xy, cell, min_points)
++            assert new.dtype == old.dtype and new.shape == old.shape
++            assert np.array_equal(new, old)
++
++
++def test_cell_tops_same_as_original():
++    rng = default_rng(11)
++    with np.errstate(invalid='ignore'):
++        for xy in clouds(12):
++            keys = np.floor(xy / 0.05).astype(np.int64)
++            height = rng.uniform(-1.0, 2.0, len(xy))
++            height[::5] = 0.5  # ties
++            if len(height) > 20:
++                height[7] = np.nan
++                height[9] = -np.inf
++            unique, top = cell_tops(keys, height)
++            old_unique, old_top = old_cell_tops(keys, height)
++            assert unique.dtype == old_unique.dtype and np.array_equal(unique, old_unique)
++            assert top.dtype == old_top.dtype
++            assert np.array_equal(top, old_top, equal_nan=True)
++
++
++def memory_cells(memory):
++    return list(memory._cells.items())
++
++
++@pytest.mark.parametrize('max_cells', [100, 1500, 20000])
++def test_memory_same_as_original(max_cells):
++    rng = default_rng(5)
++    new, old = ObstacleMemory(2.0, 5.0, 0.05, max_cells), OldMemory(2.0, 5.0, 0.05, max_cells)
++    view = NearField(0.6, math.radians(7.0), (0.1, 0.0))
++    now, pose = 0.0, Pose2D(0.0, 0.0, 0.0)
++    for step in range(60):
++        now += 0.1
++        pose = Pose2D(pose.x + rng.normal(0, 0.05), pose.y + rng.normal(0, 0.05), step * 0.03)
++        n = int(rng.integers(0, 3000))
++        xy = rng.uniform(-6.0, 6.0, (n, 2))
++        if step % 3 == 0:
++            xy = np.round(xy, 2)  # cell edges
++        height = np.round(rng.uniform(0.1, 1.5, n), 1)  # ties
++        new.update(pose, xy, height, now)
++        old.update(pose, xy, height, now)
++        assert memory_cells(new) == memory_cells(old)
++        for a, b in zip(new.points(pose, now), old.points(pose, now)):
++            assert np.array_equal(a, b)
++        assert np.array_equal(new.hidden(pose, now, view), old.hidden(pose, now, view))
++    new.update(pose, np.empty((0, 2)), np.empty(0), now)
++    old.update(pose, np.empty((0, 2)), np.empty(0), now)
++    assert memory_cells(new) == memory_cells(old)
++
++
++LAYOUTS = [
++    SectorLayout.front(math.pi, 32, 0.1, 8.0),
++    SectorLayout.circle(144, 0.1, 4.0),
++    SectorLayout.circle(72, 0.0, 4.0),
++    SectorLayout.circle(1440, 0.0, 100.0),
++    SectorLayout.front(math.radians(1.0), 1, 0.0, 0.1),
++    SectorLayout(0.3, 1.0, 7, 0.5, 2.0),
++    SectorLayout(-math.pi, FULL_CIRCLE, 4, 0.1, math.inf),
++]
++
++
++def sector_clouds(layout, seed):
++    """Yield clouds with sector edges, range limits and float32 ties on top of clouds()."""
++    rng = default_rng(seed)
++    yield from clouds(seed)
++    edges = layout.angle_min + layout.increment * np.arange(layout.num_sectors + 1)
++    limits = [layout.range_min, layout.range_max, 1.0]
++    r = np.array([x for x in limits if math.isfinite(x)])
++    angle, dist = (v.ravel() for v in np.meshgrid(edges, r))
++    yield np.column_stack((dist * np.cos(angle), dist * np.sin(angle)))
++    a = rng.uniform(-math.pi, math.pi, 400)
++    d = np.repeat(rng.uniform(0.0, 5.0, 100), 4) * (1.0 + np.tile([0.0, 1e-12, 2e-9, 1e-7], 100))
++    yield np.column_stack((d * np.cos(a), d * np.sin(a)))  # distinct float64, equal float32
++    a = np.repeat(rng.uniform(-math.pi, math.pi, 50), 6)
++    d = np.tile([1.0, 1.0 + 1e-12, 1.0 + 3e-12, 1.0, 2.0, 1.0 + 1e-9], 50)
++    yield np.column_stack((d * np.cos(a), d * np.sin(a)))  # same sector, ties around k
++
++
++def same_located(new, old):
++    for a, b in zip(new, old):
++        assert a.dtype == b.dtype and a.shape == b.shape
++        assert np.array_equal(a, b)
++
++
++@pytest.mark.parametrize('layout', LAYOUTS)
++def test_locate_and_kth_same_as_original(layout):
++    with np.errstate(invalid='ignore'):
++        for xy in sector_clouds(layout, 21):
++            located = layout.locate(xy)
++            same_located(located, old_locate(layout, xy))
++            for k in (1, 2, 3, 5):
++                new, old = kth_ranges(layout, xy, k), old_kth_ranges(layout, xy, k)
++                assert new.dtype == old.dtype == np.float32
++                assert np.array_equal(new.view(np.uint32), old.view(np.uint32))
++                again = kth_located(layout, located[1], located[2], k)  # SectorPipeline._safety
++                assert np.array_equal(again.view(np.uint32), old.view(np.uint32))

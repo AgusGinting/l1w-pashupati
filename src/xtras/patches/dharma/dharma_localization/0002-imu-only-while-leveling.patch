@@ -1,0 +1,350 @@
+diff --git a/dharma_localization/localization_node.py b/dharma_localization/localization_node.py
+index 6699b1e..1f5bf18 100644
+--- a/dharma_localization/localization_node.py
++++ b/dharma_localization/localization_node.py
+@@ -28,6 +28,7 @@ from dharma_localization.utils.conversions import (
+     status_msg,
+ )
+ from dharma_localization.utils.markers import tag_markers
++from dharma_localization.utils.retiring_group import RetiringGroup, no_event_callbacks
+ from dharma_localization.utils.scan_input import ScanInput
+ from dharma_localization.utils.tag_input import TagInput
+ from dharma_localization.utils.tag_services import TagServices
+@@ -59,7 +60,8 @@ class LocalizationNode(DharmaNode):
+         self.status_pub = self.latched(LocalizationStatus, 'localization/status')
+         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, 'localization/pose', 10)
+         self.markers_pub = self.latched(MarkerArray, 'localization/tag_markers')
+-        main, services = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
++        main, services = RetiringGroup(), MutuallyExclusiveCallbackGroup()
++        self.main_group, self.imu_sub = main, None
+         self.tag_input = TagInput(self, cfg.tag.camera_frame)
+         self.every(1.0 / cfg.publish_hz, self.tick, group=main)
+         self.every(1.0 / cfg.tag.update_hz, self.tag_input.poll, group=main)
+@@ -71,8 +73,7 @@ class LocalizationNode(DharmaNode):
+         )
+         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_pose_estimate,
+                                  10, callback_group=main)  # fmt: skip
+-        if lv.enabled:
+-            self.create_subscription(Imu, lv.imu_topic, self.on_imu, SENSOR, callback_group=main)
++        self.watch_imu()
+         if cfg.scan_match.enabled:
+             ScanInput(self, cfg.scan_match, self.odom, self.base, main)
+         for name, callback in (('start', self.srv_start), ('reset', self.srv_reset),
+@@ -142,6 +143,7 @@ class LocalizationNode(DharmaNode):
+             self.log.warning('odom not gravity-aligned', reason=reason)
+         first = self.bridge is None
+         self.bridge, self.relevel = make_bridge(base_imu, level), False
++        self.unwatch_imu()
+         self.static.send([(self.bridge.odom_init, self.odom, cfg.lio_odom_frame),
+                           (self.bridge.body_base, cfg.lio_body_frame, self.base)])  # fmt: skip
+         self.log.event(
+@@ -157,12 +159,31 @@ class LocalizationNode(DharmaNode):
+         if self.relevel:
+             self.leveler.add(*imu_vectors(msg))
+ 
++    def watch_imu(self):
++        """Subscribe to the IMU while leveling needs it (otherwise 200 Hz of idle wakeups)."""
++        with self.lock:
++            if self.imu_sub is None and self.relevel and self.leveler.enabled:
++                topic, group = self.config.value.leveling.imu_topic, self.main_group
++                self.imu_sub = self.create_subscription(
++                    Imu, topic, self.on_imu, SENSOR, callback_group=group,
++                    event_callbacks=no_event_callbacks(),
++                )  # fmt: skip
++
++    def unwatch_imu(self):
++        """Destroy the IMU subscription once leveled (only from a main_group callback)."""
++        with self.lock:
++            if self.imu_sub is not None and not self.relevel:
++                self.main_group.retire(self.imu_sub)  # never taken again: safe to destroy
++                self.destroy_subscription(self.imu_sub)
++                self.imu_sub = None
++
+     def on_restart(self, _msg: Empty):
+         """Forget map->odom and the level: the odometry restarted at a new origin."""
+         with self.lock:
+             self.send(self.localizer.reset(self.now(), 'odometry restarted: localize again'))
+         self.leveler.restart()
+         self.relevel = True  # the old bridge (and map->odom = identity) stay up meanwhile
++        self.watch_imu()
+         self.log.error('odometry restarted, map->odom invalid: show a tag or set a pose estimate')
+         self.publish_status()
+ 
+diff --git a/dharma_localization/utils/retiring_group.py b/dharma_localization/utils/retiring_group.py
+new file mode 100644
+index 0000000..a0db1a9
+--- /dev/null
++++ b/dharma_localization/utils/retiring_group.py
+@@ -0,0 +1,63 @@
++"""A mutually exclusive callback group whose subscriptions its own callbacks may destroy."""
++
++from __future__ import annotations
++
++import threading
++import weakref
++
++from rclpy.callback_groups import CallbackGroup
++
++try:
++    from rclpy.event_handler import SubscriptionEventCallbacks  # Iron+
++except ImportError:
++    from rclpy.qos_event import SubscriptionEventCallbacks
++
++# rclpy (Humble) hands a ready subscription to a worker thread, which takes its message later:
++# destroyed in between, the take raises InvalidHandle, re-raised in spin (and the group is never
++# released). A retired entity is never waited on again and beginning_execution refuses it, so
++# nothing takes from it any more; a callback of the group (holding it: the subscription's own
++# callback is not running, and none can begin later) may then destroy it at once.
++
++
++class RetiringGroup(CallbackGroup):
++    """One callback at a time, like MutuallyExclusiveCallbackGroup; retired ones never again."""
++
++    def __init__(self):
++        super().__init__()
++        self._lock = threading.Lock()
++        self._active = None
++        self._retired = weakref.WeakSet()
++
++    def retire(self, entity):
++        """Never execute entity again (call it before destroying entity)."""
++        with self._lock:
++            self._retired.add(entity)
++
++    def can_execute(self, entity) -> bool:
++        """Return True when nothing of the group runs and entity is not retired."""
++        with self._lock:
++            return self._active is None and entity not in self._retired
++
++    def beginning_execution(self, entity) -> bool:
++        """Take the group for entity, unless it is busy or entity is retired."""
++        with self._lock:
++            if self._active is not None or entity in self._retired:
++                return False
++            self._active = entity
++            return True
++
++    def ending_execution(self, entity):
++        """Release the group."""
++        with self._lock:
++            self._active = None
++
++
++def no_event_callbacks() -> SubscriptionEventCallbacks:
++    """Return event callbacks without rclpy's default QoS event handler (see below)."""
++    # That handler is a waitable the executor enters twice per wait: destroyed in between (from
++    # a worker thread), the second enter raises InvalidHandle in spin. A subscription destroyed
++    # while spinning must not have it (it only logs incompatible QoS: never for SENSOR QoS).
++    try:
++        return SubscriptionEventCallbacks(use_default_callbacks=False)
++    except TypeError:  # Foxy: no default event handlers
++        return SubscriptionEventCallbacks()
+diff --git a/test/ros/harness.py b/test/ros/harness.py
+index f96ebc1..864ec18 100644
+--- a/test/ros/harness.py
++++ b/test/ros/harness.py
+@@ -29,7 +29,7 @@ TAG_IN_MAP = make_transform((2.5, 0.4, 0.5), quat_from_rpy(-math.pi / 2, 0.0, ma
+ class FakeRobot(Node):
+     """Publishes what the robot, FAST-LIO and the detector would; the robot moves in the map."""
+ 
+-    def __init__(self, name: str):
++    def __init__(self, name: str, imu_topic: str = '/livox/imu', imu_hz: float = 50.0):
+         super().__init__(name)
+         self.static = tf2_ros.StaticTransformBroadcaster(self)
+         self.dynamic = tf2_ros.TransformBroadcaster(self)
+@@ -40,13 +40,15 @@ class FakeRobot(Node):
+                 transform_stamped(BASE_CAM, 'base_link', 'camera_color_optical_frame', stamp),
+             ]
+         )
+-        self.imu = self.create_publisher(Imu, '/livox/imu', 50)
++        self.imu = self.create_publisher(Imu, imu_topic, 50)
+         self.lock = threading.Lock()
+         tilt = make_transform(quat=quat_from_rpy(*START_TILT, 0.0))
+         self.world_start = compose(make_transform((0.0, 0.0, BASE_HEIGHT)), tilt)  # base at start
+         self.robot = Pose2D()  # true planar pose of base in the (level) world = map
+         self.tag_visible = False
++        self.imu_on = True
+         self.create_timer(0.02, self.publish)
++        self.create_timer(1.0 / imu_hz, self.publish_imu)
+ 
+     def world_base(self) -> np.ndarray:
+         """Return the true 3D base pose: planar motion on the floor, the start tilt kept."""
+@@ -62,6 +64,12 @@ class FakeRobot(Node):
+             cam_tag = inverse(world_base @ BASE_CAM) @ TAG_IN_MAP
+             out.append(transform_stamped(cam_tag, 'camera_color_optical_frame', 'base_map', stamp))
+         self.dynamic.sendTransform(out)
++
++    def publish_imu(self):
++        if not self.imu_on:
++            return
++        stamp = self.get_clock().now().to_msg()
++        world_base = self.world_base()
+         imu = Imu()
+         imu.header.stamp, imu.header.frame_id = stamp, 'livox_imu_frame'
+         up = (world_base @ BASE_IMU)[:3, :3].T @ np.array([0.0, 0.0, 1.0])  # in g, like Livox
+@@ -74,11 +82,12 @@ class FakeRobot(Node):
+ class Harness:
+     """The node under test, the fake robot and a probe node, spinning in the background."""
+ 
+-    def __init__(self, name: str, overrides: dict):
++    def __init__(self, name: str, overrides: dict, imu_hz: float = 50.0):
+         compat.init()
+         params = [Parameter(k, value=v) for k, v in overrides.items()]
+         self.node = LocalizationNode(parameter_overrides=params)
+-        self.robot = FakeRobot(f'{name}_robot')
++        imu_topic = overrides.get('leveling.imu_topic', '/livox/imu')
++        self.robot = FakeRobot(f'{name}_robot', imu_topic, imu_hz)
+         self.probe = Node(f'{name}_probe')
+         self.status = Collector(self.probe, LocalizationStatus, 'localization/status', LATCHED)
+         self.buffer = tf2_ros.Buffer()
+diff --git a/test/ros/test_imu_subscription.py b/test/ros/test_imu_subscription.py
+new file mode 100644
+index 0000000..5d5d61e
+--- /dev/null
++++ b/test/ros/test_imu_subscription.py
+@@ -0,0 +1,145 @@
++"""The IMU is only subscribed while leveling; destroying it never crashes a multi-threaded spin."""
++
++from __future__ import annotations
++
++import time
++
++import pytest
++
++rclpy = pytest.importorskip('rclpy')
++
++from harness import Harness  # noqa: E402
++from rclpy.executors import MultiThreadedExecutor  # noqa: E402
++from rclpy.node import Node  # noqa: E402
++from std_msgs.msg import Empty  # noqa: E402
++
++from dharma_localization.utils.retiring_group import (  # noqa: E402
++    RetiringGroup,
++    no_event_callbacks,
++)
++from dharma_utils.ros import compat  # noqa: E402
++from dharma_utils.testing import wait_for  # noqa: E402
++
++IMU_TOPIC = '/test_cpu_opt/imu'
++STRESS_TOPIC = '/test_cpu_opt/stress'
++
++
++def imu_subscribed(node) -> bool:
++    return node.imu_sub is not None or any(s.topic == IMU_TOPIC for s in node.subscriptions)
++
++
++@pytest.fixture
++def loc(tmp_path):
++    overrides = {
++        'sites_dir': str(tmp_path),
++        'leveling.window_sec': 0.1,
++        'leveling.imu_topic': IMU_TOPIC,
++    }
++    harness = Harness('imu_sub', overrides, imu_hz=200.0)
++    yield harness
++    harness.close()
++
++
++def test_imu_unsubscribed_once_leveled_and_back_after_restart(loc):
++    node, robot = loc.node, loc.robot
++    assert loc.bridge_up()
++    assert node.bridge.leveled
++    assert wait_for(lambda: not imu_subscribed(node), 2.0)
++    assert wait_for(lambda: robot.imu.get_subscription_count() == 0, 5.0)  # gone from the graph
++    restarted = loc.probe.create_publisher(Empty, 'odometry/restarted', 10)
++    assert wait_for(lambda: restarted.get_subscription_count() > 0, 5.0)
++    # odometry restart with the IMU silent: subscribed again, waiting to level
++    robot.imu_on = False
++    old = node.bridge
++    restarted.publish(Empty())
++    assert wait_for(lambda: node.relevel and node.imu_sub is not None, 3.0)
++    assert wait_for(lambda: robot.imu.get_subscription_count() == 1, 5.0)
++    time.sleep(0.3)
++    assert node.relevel  # no stale samples: leveling waits for the IMU
++    assert node.bridge is old
++    robot.imu_on = True
++    assert wait_for(lambda: node.bridge is not old, 5.0)
++    assert node.bridge.leveled
++    assert wait_for(lambda: not imu_subscribed(node), 2.0)
++    assert loc.spinner.thread.is_alive()
++
++
++def test_restarts_under_200hz_imu_never_crash_the_executor(loc):
++    node = loc.node
++    assert loc.bridge_up()
++    restarted = loc.probe.create_publisher(Empty, 'odometry/restarted', 10)
++    assert wait_for(lambda: restarted.get_subscription_count() > 0, 5.0)
++    cycles, end = 0, time.monotonic() + 5.0
++    while time.monotonic() < end:
++        old = node.bridge
++        restarted.publish(Empty())
++        assert wait_for(lambda: node.bridge is not old, 5.0)  # leveled again from the new IMU
++        assert node.bridge.leveled
++        assert wait_for(lambda: not imu_subscribed(node), 2.0)
++        cycles += 1
++    assert cycles >= 5
++    assert loc.spinner.thread.is_alive(), 'spin raised (InvalidHandle?)'
++
++
++def test_retiring_group_destroy_and_create_from_its_timer_under_load():
++    """A timer of the group destroys / recreates the subscription every 3 ms, 1 kHz input."""
++    compat.init()
++    sub_node, pub_node = Node('retire_sub'), Node('retire_pub')
++    group = RetiringGroup()
++    publisher = pub_node.create_publisher(Empty, STRESS_TOPIC, 10)
++    pub_node.create_timer(0.001, lambda: publisher.publish(Empty()))
++    state = {'sub': None, 'cycles': 0, 'messages': 0}
++
++    def on_msg(_msg):
++        state['messages'] += 1
++
++    def toggle():
++        if state['sub'] is None:
++            state['sub'] = sub_node.create_subscription(
++                Empty, STRESS_TOPIC, on_msg, 10, callback_group=group,
++                event_callbacks=no_event_callbacks(),
++            )  # fmt: skip
++            return
++        sub, state['sub'] = state['sub'], None
++        group.retire(sub)
++        sub_node.destroy_subscription(sub)
++        state['cycles'] += 1
++
++    sub_node.create_timer(0.003, toggle, callback_group=group)
++    executor = MultiThreadedExecutor(num_threads=4)
++    executor.add_node(sub_node)
++    executor.add_node(pub_node)
++    errors = []
++    try:
++        end = time.monotonic() + 4.0
++        while time.monotonic() < end:
++            try:
++                executor.spin_once(timeout_sec=0.1)
++            except Exception as error:
++                errors.append(repr(error))
++    finally:
++        compat.stop_executor(executor)  # as dharma_utils run(): queued handlers finish first
++        sub_node.destroy_node()
++        pub_node.destroy_node()
++        compat.try_shutdown()
++    assert not errors, errors[:3]
++    assert state['cycles'] > 100
++    assert state['messages'] > 100
++
++
++class Entity:
++    """Stands in for a subscription or timer (weak-referenceable)."""
++
++
++def test_retiring_group_is_mutually_exclusive_and_refuses_retired():
++    group, a, b = RetiringGroup(), Entity(), Entity()
++    assert group.can_execute(a)
++    assert group.beginning_execution(a)
++    assert not group.can_execute(b)
++    assert not group.beginning_execution(b)
++    group.retire(b)  # from a's callback
++    group.ending_execution(a)
++    assert group.can_execute(a)
++    assert not group.can_execute(b)
++    assert not group.beginning_execution(b)
++    assert group.beginning_execution(a)

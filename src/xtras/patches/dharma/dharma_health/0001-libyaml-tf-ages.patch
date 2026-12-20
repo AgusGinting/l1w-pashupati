@@ -1,0 +1,242 @@
+diff --git a/dharma_health/core/checks/tf.py b/dharma_health/core/checks/tf.py
+index 2e3908b..f93f4bd 100644
+--- a/dharma_health/core/checks/tf.py
++++ b/dharma_health/core/checks/tf.py
+@@ -4,11 +4,33 @@ from __future__ import annotations
+ 
+ from collections import deque
+ 
++import yaml
++
+ from dharma_health.core.checks.base import Check, Issue, Level, fmt
+ from dharma_health.core.config import TfConfig
+ from dharma_health.core.specs import parse_edge
+ 
+ MIN_SAMPLES = 3  # samples needed to tell a clock offset from load
++# libyaml parses the same documents to the same values, many times faster than pure Python.
++FRAMES_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
++
++
++def load_frames(text: str) -> dict:
++    """Parse tf2's all_frames_as_yaml() text: frame -> {parent, most_recent_transform, ...}."""
++    try:
++        return yaml.load(text, Loader=FRAMES_LOADER) or {}
++    except yaml.YAMLError:
++        return {}
++
++
++def edge_ages(frames: dict, now: float) -> dict[str, tuple[str, float]]:
++    """Return child -> (parent, age of its newest transform) per dynamic edge, as TfCache does."""
++    out = {}
++    for child, info in frames.items():
++        newest = float(info.get('most_recent_transform', 0.0) or 0.0)
++        if newest > 0.0:
++            out[child] = (info.get('parent', ''), now - newest)
++    return out
+ 
+ 
+ class EdgeHistory:
+diff --git a/dharma_health/health_monitor_node.py b/dharma_health/health_monitor_node.py
+index 58f0481..b681756 100644
+--- a/dharma_health/health_monitor_node.py
++++ b/dharma_health/health_monitor_node.py
+@@ -14,7 +14,7 @@ from dharma_health.core.checks.scan import SafetyScanCheck
+ from dharma_health.core.checks.sensors import SensorCheck
+ from dharma_health.core.checks.state import StateCheck
+ from dharma_health.core.checks.system import SystemCheck
+-from dharma_health.core.checks.tf import TfCheck
++from dharma_health.core.checks.tf import TfCheck, edge_ages, load_frames
+ from dharma_health.core.config import HealthConfig
+ from dharma_health.core.report import Report, aggregate
+ from dharma_health.core.stamp import cdr_stamp, starts_with_header
+@@ -165,7 +165,10 @@ class HealthMonitorNode(DharmaNode):
+         if self.tf_check is not None:
+             self.tf_check.chain = self._chain()
+             chain_ok = self.tf.lookup(*self.tf_check.chain) is not None
+-            self.tf_check.observe(self.clock_now(), self.tf.edge_ages(), chain_ok)
++            t = self.clock_now()
++            # TfCache.edge_ages() with libyaml: the pure-Python parse was ~10% of this node's CPU
++            frames = load_frames(self.tf.buffer.all_frames_as_yaml())
++            self.tf_check.observe(t, edge_ages(frames, self.clock_now()), chain_ok)
+ 
+     def _checks(self) -> list[Check]:
+         checks = [self.sensor_check, self.system_check, self.node_check, self.state_check]
+diff --git a/test/ros/test_health_node.py b/test/ros/test_health_node.py
+index 21e2f87..b3b78a3 100644
+--- a/test/ros/test_health_node.py
++++ b/test/ros/test_health_node.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import time
++from types import SimpleNamespace
+ 
+ from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+ from geometry_msgs.msg import TransformStamped
+@@ -14,6 +15,7 @@ from sensor_msgs.msg import PointCloud2
+ from tf2_ros import TransformBroadcaster
+ 
+ from dharma_health.core.checks.state import Field, LocalizationState, OdometryState
++from dharma_health.core.checks.tf import edge_ages, load_frames
+ from dharma_health.core.stamp import cdr_stamp
+ from dharma_health.health_monitor_node import HealthMonitorNode
+ from dharma_interfaces.msg import (
+@@ -23,7 +25,7 @@ from dharma_interfaces.msg import (
+     OdometryStatus,
+     SectorScan,
+ )
+-from dharma_utils.ros import LATCHED, compat
++from dharma_utils.ros import LATCHED, TfCache, compat
+ from dharma_utils.ros.time import to_stamp
+ from dharma_utils.testing import Collector
+ 
+@@ -190,6 +192,13 @@ def test_tf_edge_with_a_steady_offset_is_a_clock_problem():
+         diag = rig.diagnostic(f'tf:{parent}->{child}')
+         assert diag is not None and diag.level == DiagnosticStatus.WARN
+         assert 'steady (source clock offset?)' in diag.message
++        seen = []
++        observe = rig.node.tf_check.observe
++        rig.node.tf_check.observe = lambda t, edges, ok: (seen.append(edges), observe(t, edges, ok))
++        rig.node.evaluate()
++        reference = rig.node.tf.edge_ages()  # dharma_utils, pure-Python YAML, a moment later
++        assert {c: p for c, (p, _) in seen[0].items()} == {c: p for c, (p, _) in reference.items()}
++        assert all(abs(seen[0][c][1] - a) < 0.05 for c, (_, a) in reference.items())
+     finally:
+         stop_rig(rig)
+ 
+@@ -229,3 +238,31 @@ def test_stamp_from_a_real_serialized_message():
+     cloud.header.stamp.sec, cloud.header.stamp.nanosec = 1234, 500_000_000
+     cloud.header.frame_id = 'lidar'
+     assert cdr_stamp(serialize_message(cloud)) == 1234.5
++
++def robot_sized_buffer(now: float, edges: int = 40):
++    """A tf2 buffer of a chain of edges: every third static, the others with 2 s of history."""
++    buffer = compat.tf_buffer(10.0)
++    for k in range(1, edges + 1):
++        t = TransformStamped()
++        t.header.frame_id, t.child_frame_id = f'link_{k // 2}', f'link_{k}'
++        t.transform.rotation.w = 1.0
++        if k % 3 == 0:
++            t.header.stamp = to_stamp(now - 5.0)
++            buffer.set_transform_static(t, 'test')
++            continue
++        for j in range(20):  # 10 Hz, the newest one 7 ms * k old
++            t.header.stamp = to_stamp(now - 0.007 * k - 0.1 * (19 - j))
++            buffer.set_transform(t, 'test')
++    return buffer
++
++
++def test_edge_ages_equal_tf_cache_on_a_real_buffer():
++    """The libyaml path gives exactly TfCache.edge_ages() (pure-Python safe_load) of a buffer."""
++    now_ns = 1_766_312_346_250_000_000
++    buffer = robot_sized_buffer(now_ns * 1e-9)
++    clock = SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=now_ns))
++    cache = SimpleNamespace(buffer=buffer, node=SimpleNamespace(get_clock=lambda: clock))
++    expected = TfCache.edge_ages(cache)
++    got = edge_ages(load_frames(buffer.all_frames_as_yaml()), now_ns * 1e-9)
++    assert got == expected
++    assert len(got) == 27 and got['link_4'][0] == 'link_2'
+diff --git a/test/unit/test_tf.py b/test/unit/test_tf.py
+index cf38c47..4cd2708 100644
+--- a/test/unit/test_tf.py
++++ b/test/unit/test_tf.py
+@@ -2,9 +2,11 @@
+ 
+ from __future__ import annotations
+ 
++import yaml
++
+ from dharma_health.core.checks.base import Level
+ from dharma_health.core.checks.clock import ClockCheck, parse_chrony_tracking
+-from dharma_health.core.checks.tf import TfCheck
++from dharma_health.core.checks.tf import TfCheck, edge_ages, load_frames
+ from dharma_health.core.config import ClockConfig, TfConfig
+ 
+ CHRONY = """Reference ID    : C0A80001 (gateway)
+@@ -15,6 +17,86 @@ Leap status     : Normal
+ """
+ 
+ 
++# (child, parent, broadcaster, rate, newest, oldest): dynamic, static (stamp 0), odd names
++FRAMES = [
++    ('camera_init', 'odom', 'default_authority', 10000.0, 0.0, 0.0),
++    ('body', 'camera_init', 'default_authority', 10.012, 1766312345.678, 1766312335.689),
++    ('base_link', 'odom', 'default_authority', 45.004, 1766312345.701, 1766312335.701),
++    ('odom', 'map', 'no recorded authority', 2.0, 1766312344.9, 1766312335.4),
++    ('camera_color_optical_frame', 'camera_link', 'default_authority', 10000.0, 0.0, 0.0),
++    ('robot_1/leg_FL', 'robot_1/base', 'default_authority', 500.25, 1766312345.712, 1766312335.7),
++]
++
++
++def frames_yaml(frames) -> str:
++    """Text as tf2 BufferCore::allFramesAsYAML() writes it (precision 3, "name: " lines)."""
++    out = []
++    for child, parent, authority, rate, newest, oldest in frames:
++        out += [
++            f'{child}: ',
++            f"  parent: '{parent}'",
++            f"  broadcaster: '{authority}'",
++            f'  rate: {rate:.3f}',
++            f'  most_recent_transform: {newest:.3f}',
++            f'  oldest_transform: {oldest:.3f}',
++            f'  buffer_length: {newest - oldest:.3f}',
++        ]
++    return ''.join(line + '\n' for line in out) if out else '[]'
++
++
++FRAMES_YAML = frames_yaml(FRAMES)
++# a robot-sized tree: 40 edges, every third static
++BIG_YAML = frames_yaml(
++    (f'link_{k}', f'link_{k // 2}', 'default_authority', 30.0, newest, 1766312335.0)
++    for k in range(1, 41)
++    for newest in [0.0 if k % 3 == 0 else 1766312345.0 + k * 0.013]
++)
++
++
++def reference_edge_ages(text: str, now: float) -> dict:
++    """dharma_utils TfCache.edge_ages() as it is: pure-Python yaml.safe_load."""
++    try:
++        frames = yaml.safe_load(text) or {}
++    except yaml.YAMLError:
++        return {}
++    out = {}
++    for child, info in frames.items():
++        newest = float(info.get('most_recent_transform', 0.0) or 0.0)
++        if newest > 0.0:
++            out[child] = (info.get('parent', ''), now - newest)
++    return out
++
++
++def test_frames_loader_matches_safe_load():
++    for text in (FRAMES_YAML, BIG_YAML):
++        frames = load_frames(text)
++        assert frames == yaml.safe_load(text)
++        assert [type(v) for f in frames.values() for v in f.values()] == [
++            type(v) for f in yaml.safe_load(text).values() for v in f.values()
++        ]
++    assert len(load_frames(BIG_YAML)) == 40
++    for text in ('[]', '', 'a: [unclosed', '\t: bad', 'x: {'):  # empty, or a YAMLError both ways
++        assert load_frames(text) == {} == reference_edge_ages(text, 0.0)
++
++
++def test_edge_ages_match_tf_cache():
++    now = 1766312346.0
++    ages = edge_ages(load_frames(FRAMES_YAML), now)
++    assert ages == reference_edge_ages(FRAMES_YAML, now)
++    assert set(ages) == {'body', 'base_link', 'odom', 'robot_1/leg_FL'}  # static edges left out
++    assert ages['body'][0] == 'camera_init'
++    assert edge_ages(load_frames(BIG_YAML), now) == reference_edge_ages(BIG_YAML, now)
++    assert len(edge_ages(load_frames(BIG_YAML), now)) == 27
++    assert edge_ages(load_frames('[]'), now) == reference_edge_ages('[]', now) == {}
++
++
++def test_frames_loader_is_libyaml_when_installed():
++    from dharma_health.core.checks import tf
++
++    expected = yaml.CSafeLoader if yaml.__with_libyaml__ else yaml.SafeLoader
++    assert tf.FRAMES_LOADER is expected
++
++
+ def run_edges(ages, step=1.0, parent='camera_init', child='body', config=None):
+     """Feed ages (s) sampled every step seconds while the edge keeps updating."""
+     tf = TfCheck(config or TfConfig())
