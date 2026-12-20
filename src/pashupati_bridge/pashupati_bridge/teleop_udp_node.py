@@ -48,9 +48,7 @@ class TeleopUdpNode(DharmaNode):
         self.estop_pub = self.create_publisher(String, 'control/estop_request', EVENTS)
         self.calls = CommandClients(self, cfg, self.speed_range)
         self.patrol = PatrolSpeed(self.calls.speed_client, self.speed_range)
-        self.telemetry = Telemetry(
-            self, cfg.health_diagnostics_topic, cfg.driver_diagnostics_topic, self.send_route
-        )
+        self.telemetry = Telemetry(self, cfg, self.send_route)
         self.streams = Streams(self, cfg, self.send_stream)
         self.pinger = None
         if cfg.internet_target:
@@ -165,7 +163,8 @@ class TeleopUdpNode(DharmaNode):
     def on_joy(self, message: dict):
         """Publish a clamped stick command; NaN, inf and non-numbers count as 0."""
         twist = Twist()
-        vx, vy, wz = self.limits
+        docked = commands.docking_busy(self.telemetry.state['docking'])  # undock first
+        vx, vy, wz = (0.0, 0.0, 0.0) if docked else self.limits
         twist.linear.x = protocol.clamp_axis(message.get('vx'), vx)
         twist.linear.y = protocol.clamp_axis(message.get('vy'), vy)
         twist.angular.z = protocol.clamp_axis(message.get('wz'), wz)
@@ -186,8 +185,9 @@ class TeleopUdpNode(DharmaNode):
         if name in commands.LOCAL:
             self.local_command(key, name)
             return
-        if name not in self.calls.table:
-            self.ack(key, False, f'unknown command {name}')
+        refusal = commands.docked_refusal(name, self.telemetry.state['docking'])
+        if name not in self.calls.table or refusal:
+            self.ack(key, False, refusal or f'unknown command {name}')
             return
         client, make = self.calls.table[name]
         try:

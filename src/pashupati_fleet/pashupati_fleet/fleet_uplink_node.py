@@ -66,7 +66,11 @@ class FleetUplinkNode(DharmaNode):
                               self.spool, self.log)  # fmt: skip
         self.io = ThreadPoolExecutor(max_workers=1)
         self.estop_pub = self.create_publisher(String, 'control/estop_request', EVENTS)
-        self.triggers = {name: self.create_client(Trigger, s) for name, s in TRIGGERS.items()}
+        dock_ns = cfg.docking_ns.strip('/') or 'docking'
+        self.triggers = {
+            name: self.create_client(Trigger, s.replace('docking/', f'{dock_ns}/', 1))
+            for name, s in TRIGGERS.items()
+        }
         self.load_client = self.create_client(LoadPath, 'navigation/load_path')
         self.start_client = self.create_client(Trigger, 'navigation/start')
         self.switches = {c: self.create_client(SetParameters, f'{n}/set_parameters')

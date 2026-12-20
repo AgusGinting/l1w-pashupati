@@ -9,6 +9,29 @@ def test_every_trigger_is_a_dharma_service():
     assert commands.TRIGGERS['nav_start'] == 'navigation/start'
     assert commands.TRIGGERS['record_start'] == 'route/start'
     assert commands.TRIGGERS['dock'] == 'docking/dock'
+    assert commands.TRIGGERS['dock_start'] == 'docking/dock'
+    assert commands.TRIGGERS['dock_stop'] == 'docking/undock'
+
+
+def test_docking_services_follow_the_docking_namespace():
+    assert commands.docking_service('docking/dock', 'docking') == 'docking/dock'
+    assert commands.docking_service('docking/undock', '/l1w/docking/') == 'l1w/docking/undock'
+    assert commands.docking_service('docking/status', 'l1w/docking') == 'l1w/docking/status'
+    assert commands.docking_service('navigation/start', 'l1w/docking') == 'navigation/start'
+    assert commands.docking_service('docking/dock', '') == 'docking/dock'
+
+
+def test_moves_wait_for_the_undock():
+    docked = {'state': 'docked', 'message': '', 'charging': True}
+    for name in ('nav_start', 'nav_resume', 'stand_up'):
+        assert commands.docked_refusal(name, docked) == 'docking docked: undock first'
+    for name in ('dock_stop', 'undock', 'estop', 'sit_down', 'nav_stop'):
+        assert commands.docked_refusal(name, docked) is None
+    for word in ('idle', 'failed'):
+        assert commands.docked_refusal('nav_start', {'state': word}) is None
+    assert commands.docked_refusal('nav_start', None) is None
+    assert commands.docking_busy({'state': 'undocking'}) == 'undocking'
+    assert commands.docking_busy(None) == ''
 
 
 def test_modes():

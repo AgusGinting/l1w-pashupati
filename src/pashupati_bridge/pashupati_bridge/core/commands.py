@@ -21,8 +21,14 @@ TRIGGERS = {
     'record_tags': 'localization/record_tags',
     'dock': 'docking/dock',
     'undock': 'docking/undock',
+    'dock_start': 'docking/dock',  # the app's names for dock and undock
+    'dock_stop': 'docking/undock',
     'trip_reset': 'odometry/trip_reset',
 }
+DOCKING = 'docking'  # namespace of the docking services in TRIGGERS (TeleopConfig.docking_ns)
+# state.docking words while the robot is on, at or moving onto the dock, and what then waits
+DOCK_BUSY = ('going', 'aligning', 'program', 'docked', 'undocking')
+REFUSED_WHILE_DOCKED = ('nav_start', 'nav_resume', 'stand_up')
 # answered by the gateway itself, without a service
 LOCAL = ('get_route', 'inspection_categories', 'inspection_models', 'list_routes')
 # commands that latch the software e-stop at once, before any service answers
@@ -33,6 +39,27 @@ CATEGORY_NAME = re.compile(r'^[a-z][a-z0-9_]{0,31}$')  # as the anomaly detector
 MAX_CATEGORIES = 12
 MAX_CATEGORY_DESC = 200
 MAX_DWELL_SEC = 3600.0
+
+
+def docking_service(service: str, docking_ns: str) -> str:
+    """Return a docking/* service under docking_ns (e.g. a robot's own docking node)."""
+    head, _, tail = service.partition('/')
+    ns = docking_ns.strip('/')
+    return f'{ns}/{tail}' if head == DOCKING and ns else service
+
+
+def docking_busy(docking) -> str:
+    """Return the state.docking word while docking holds the robot, '' otherwise."""
+    word = docking.get('state') if isinstance(docking, dict) else None
+    return word if word in DOCK_BUSY else ''
+
+
+def docked_refusal(name: str, docking) -> str | None:
+    """Return why a command must wait for the undock, or None."""
+    word = docking_busy(docking)
+    if word and name in REFUSED_WHILE_DOCKED:
+        return f'docking {word}: undock first'
+    return None
 
 
 def mode_of(args: dict) -> str:

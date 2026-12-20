@@ -1,0 +1,27 @@
+"""Pure logic of arc_bridge and arc_dock_node (no ROS graph needed)."""
+from l1w_arc_dock import arc_bridge
+
+
+def test_bridge_phases():
+    arc_bridge.self_test()
+
+
+def test_docking_state_mapping():
+    from l1w_arc_dock.arc_dock_node import charge_state, docking_state
+    from dharma_interfaces.msg import DockingStatus as S
+
+    assert docking_state('docking', 0, False, False) == S.SEARCHING   # ARC 3 s start delay
+    assert docking_state('docking', 4, False, False) == S.CENTERING
+    assert docking_state('docking', 5, False, False) == S.APPROACHING
+    assert docking_state('docking', 6, False, False) == S.SITTING
+    assert docking_state('charging', 7, False, False) == S.CHARGING    # dock not powered yet
+    assert docking_state('charging', 7, True, False) == S.DOCKED       # current flowing
+    assert docking_state('undocking', 9, False, False) == S.UNDOCKING
+    assert docking_state('failing', 8, False, False) == S.UNDOCKING    # ARC backs off itself
+    assert docking_state('failed', 0, False, False) == S.FAILED
+    assert docking_state('done', 0, False, True) == S.UNDOCKING        # control going back
+    assert docking_state('done', 0, False, False) == S.IDLE
+    assert charge_state(S.DOCKED) == 'charging'
+    assert charge_state(S.FAILED) == 'error'
+    assert charge_state(S.APPROACHING) == 'docking'
+    assert charge_state(S.IDLE) == 'idle'

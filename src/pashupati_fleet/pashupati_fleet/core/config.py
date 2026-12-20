@@ -53,3 +53,6 @@ class FleetConfig:
     driver_diagnostics_topic: str = param(
         '/robot/diagnostics', live=False, doc="the robot driver's status (/<robot_ns>/diagnostics)"
     )
+    docking_ns: str = param(
+        'docking', live=False, doc='namespace of dock and undock (a robot docking node)'
+    )

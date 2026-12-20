@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>l1w_arc_dock</name>
+  <version>0.1.0</version>
+  <description>Docking and charging for the Genisom L1W through the vendor ARC: arc_dock_node serves Pashupati's docking/* and arc_bridge owns the vendor /arc/* topics. Charging is done by arc_platform on the Firefly.</description>
+  <maintainer email="dev@example.com">l1w-pashupati</maintainer>
+  <license>Proprietary</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>l1w_bringup</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>dharma_interfaces</exec_depend>
+  <!-- arc_bridge also needs robots_dog_msgs, which comes with the vendor ROS install in
+       /opt/ros/humble, not with this workspace; it runs from its own systemd unit. -->
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

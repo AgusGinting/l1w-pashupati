@@ -8,6 +8,29 @@ from pashupati_utils.core.numbers import number
 
 PEOPLE_BOX_SEC = 2.0  # older person boxes are not drawn
 MAX_ISSUES = 5
+# DockingStatus state name -> the app's word in state.docking (the DharmaController's words)
+DOCKING_WORDS = {
+    'IDLE': 'idle',
+    'SEARCHING': 'aligning',
+    'CENTERING': 'aligning',
+    'SETTLING': 'aligning',
+    'APPROACHING': 'going',
+    'BACKING_OFF': 'going',
+    'SITTING': 'program',
+    'CHARGING': 'program',
+    'DOCKED': 'docked',
+    'UNDOCKING': 'undocking',
+    'FAILED': 'failed',
+}
+
+
+def docking_summary(name: str, message: str, charging: bool) -> dict:
+    """Return state.docking for a DockingStatus state name (unknown: idle)."""
+    return {
+        'state': DOCKING_WORDS.get(name, 'idle'),
+        'message': text(message, 160),
+        'charging': bool(charging),
+    }
 
 
 def text(value, limit: int) -> str:

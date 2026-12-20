@@ -35,6 +35,9 @@ class TeleopConfig:
     robot_commands: tuple[str, ...] = param(
         ROBOT_COMMANDS, live=False, doc="the handheld's action menu, std_srvs/Trigger each"
     )
+    docking_ns: str = param(
+        'docking', live=False, doc='namespace of dock, undock and status (a robot docking node)'
+    )
     sites_dir: str = param('~/dharma/map', live=False, doc='taught routes are listed from here')
     camera_topic: str = param(
         '/camera/camera/color/image_raw/compressed', live=False, doc='JPEG frames for the handheld'

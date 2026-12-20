@@ -14,6 +14,7 @@ from std_msgs.msg import String
 
 from dharma_interfaces.msg import (
     ControlStatus,
+    DockingStatus,
     HealthStatus,
     LocalizationStatus,
     NavigationStatus,
@@ -21,8 +22,10 @@ from dharma_interfaces.msg import (
     WaypointPath,
 )
 from dharma_utils.ros import COMMAND, LATCHED
-from pashupati_bridge.core import protocol
+from pashupati_bridge.core import commands, protocol
 from pashupati_bridge.core.summaries import (
+    DOCKING_WORDS,
+    docking_summary,
     handheld_health,
     inspection_summary,
     mission_text,
@@ -32,6 +35,7 @@ from pashupati_bridge.core.summaries import (
 
 DETECTOR_STALE_SEC = 6.0  # anomaly_detector/status and people_status come every 2 s
 ROUTE_POINTS = 600  # the route sent to the handheld, at most
+DOCKING_NAMES = {getattr(DockingStatus, name): name for name in DOCKING_WORDS}
 
 
 def level_of(diagnostic) -> int:
@@ -43,7 +47,7 @@ def level_of(diagnostic) -> int:
 class Telemetry:
     """Subscribes to the status topics and keeps the handheld's view of the robot."""
 
-    def __init__(self, node, health_diagnostics: str, driver_diagnostics: str, on_route):
+    def __init__(self, node, config, on_route):
         self.on_route = on_route  # called with the new route points
         self.state = {
             'mode': 'auto',
@@ -59,6 +63,7 @@ class Telemetry:
             'estop': False,
             'field': None,
             'trip': None,
+            'docking': None,  # {state, message, charging} once docking status was heard
         }
         self.route: list = []
         self.findings: list = []
@@ -68,15 +73,17 @@ class Telemetry:
         sub(NavigationStatus, 'navigation/status', self.on_nav, 10)
         sub(LocalizationStatus, 'localization/status', self.on_localization, LATCHED)
         sub(HealthStatus, 'health/status', self.on_health, LATCHED)
-        sub(DiagnosticArray, health_diagnostics, self.on_findings, 10)
+        sub(DiagnosticArray, config.health_diagnostics_topic, self.on_findings, 10)
         sub(
             String, 'anomaly_detector/status', lambda m: self.on_detector('inspection', m), LATCHED
         )
         sub(String, 'perception/people_status', lambda m: self.on_detector('people', m), LATCHED)
         sub(WaypointPath, 'navigation/waypoints', self.on_waypoints, LATCHED)
         sub(TripStatus, 'odometry/trip', self.on_trip, LATCHED)
+        docking_status = commands.docking_service('docking/status', config.docking_ns)
+        sub(DockingStatus, docking_status, self.on_docking, LATCHED)
         sub(BatteryState, 'battery', self.on_battery, 10)
-        sub(DiagnosticArray, driver_diagnostics, self.on_driver, 10)
+        sub(DiagnosticArray, config.driver_diagnostics_topic, self.on_driver, 10)
         sub(Twist, 'cmd_vel', self.on_cmd_vel, COMMAND)
 
     def on_control(self, msg: ControlStatus):
@@ -153,6 +160,11 @@ class Telemetry:
         self.state['trip'] = trip_summary(
             msg.distance, msg.moving_sec, msg.speed, msg.average, msg.max_speed, since
         )
+
+    def on_docking(self, msg: DockingStatus):
+        """The docking state in the app's words."""
+        name = DOCKING_NAMES.get(int(msg.state), '')
+        self.state['docking'] = docking_summary(name, msg.message, msg.charging)
 
     def on_battery(self, msg: BatteryState):
         """Battery readings."""

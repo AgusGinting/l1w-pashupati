@@ -25,7 +25,7 @@ class CommandClients:
         self.speed_range = speed_range  # () -> (low, high) m/s of the patrol speed
         self.table: dict = {}
         for name, service in commands.TRIGGERS.items():
-            self.add_trigger(name, service)
+            self.add_trigger(name, commands.docking_service(service, config.docking_ns))
         self.table['set_mode'] = (
             node.create_client(SetMode, 'control/set_mode'),
             lambda a: SetMode.Request(mode=commands.mode_of(a), source=config.remote_source),

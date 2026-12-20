@@ -1,12 +1,26 @@
 from __future__ import annotations
 
 from pashupati_bridge.core.summaries import (
+    docking_summary,
     handheld_health,
     inspection_summary,
     mission_text,
     people_summary,
     trip_summary,
 )
+
+
+def test_docking_in_the_apps_words():
+    assert docking_summary('DOCKED', 'on the dock', 1) == {
+        'state': 'docked', 'message': 'on the dock', 'charging': True,
+    }  # fmt: skip
+    words = {n: docking_summary(n, '', False)['state'] for n in
+             ('IDLE', 'SEARCHING', 'APPROACHING', 'SITTING', 'CHARGING', 'UNDOCKING', 'FAILED')}
+    assert words == {'IDLE': 'idle', 'SEARCHING': 'aligning', 'APPROACHING': 'going',
+                     'SITTING': 'program', 'CHARGING': 'program', 'UNDOCKING': 'undocking',
+                     'FAILED': 'failed'}  # fmt: skip
+    assert docking_summary('NEW_STATE', 'x' * 300, False)['state'] == 'idle'
+    assert len(docking_summary('IDLE', 'x' * 300, False)['message']) == 160
 
 
 def test_inspection_summary():
