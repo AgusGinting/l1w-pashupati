@@ -18,7 +18,7 @@ docking_node:
     tag:
       frame: charging_dock # dock_support_node: the vendor's calibrated dock pose
       normal_axis: z
-      max_range: 2.5
+      max_range: 3.5 # the robot backs off past 2.5 m between attempts
       timeout_sec: 0.5
     goal:
       distance: 0.670 # ARC pre-sit pose from the dock calibration

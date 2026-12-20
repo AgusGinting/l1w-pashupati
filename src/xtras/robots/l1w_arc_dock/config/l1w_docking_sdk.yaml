@@ -13,7 +13,8 @@ docking_node:
     tag:
       frame: charging_dock          # published by dock_support_node (vendor calibrated pose)
       normal_axis: z                # tag z is the plate normal (robot on +z in T_tag_dockbase)
-      max_range: 2.5                # the vendor pose is noisy past ~1.8 m from the tag
+      max_range: 3.5                # backing off from ~2 m must not lose the tag (2.5 did, 03:26);
+                                    # the pose is noisy far out, docking_node smooths/rejects outliers
       timeout_sec: 0.5
     goal:
       distance: 0.670               # ARC pre-sit pose; sitting brings base_link back ~5.5 cm
