@@ -42,7 +42,7 @@ rtsp_camera:
     frame_id: front_camera_optical_frame
     width: 1280
     height: 720
-    max_fps: 20.0 # the node gate drops jittered frames: 20 gives ~15 fps from the 1080p stream
+    max_fps: 5.0 # 5 fps as the original site file: 15-20 fps cost CPU the Jetson needs for FAST-LIO
     compressed_fps: 5.0
     default_hfov_deg: 90.0
 
