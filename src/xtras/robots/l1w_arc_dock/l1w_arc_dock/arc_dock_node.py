@@ -107,6 +107,8 @@ class ArcDockNode(Node):
         robot_ns = '/' + p('robot_ns', 'l1w').value.strip('/')
         self.mode_timeout = p('control_timeout', 8.0).value
         self.abort_timeout = p('abort_timeout', 15.0).value
+        self.handback_timeout = p('handback_timeout', 10.0).value
+        self.handback_failed = False  # last run ended but the SDK never got control back
 
         cb = ReentrantCallbackGroup()
         self.lock = threading.Lock()
@@ -212,7 +214,7 @@ class ArcDockNode(Node):
         if not rep.get('ok'):
             return False, f'ARC menolak dock: {rep.get("reason")}'
         with self.lock:
-            self.op, self.message = 'dock', 'docking dimulai'
+            self.op, self.message, self.handback_failed = 'dock', 'docking dimulai', False
         return True, 'docking dimulai'
 
     def srv_undock(self, req, res):
@@ -239,7 +241,7 @@ class ArcDockNode(Node):
         if not rep.get('ok'):
             return False, f'ARC menolak undock: {rep.get("reason")}'
         with self.lock:
-            self.op, self.message = 'undock', 'undock dimulai'
+            self.op, self.message, self.handback_failed = 'undock', 'undock dimulai', False
         return True, 'undock dimulai'
 
     def srv_stop(self, req, res):
@@ -250,14 +252,22 @@ class ArcDockNode(Node):
         return res
 
     def resume_sdk(self, final_message):
-        """Give the robot back to l1w_driver; IDLE only after function_mode=sdk."""
-        ok, msg = self.trigger(self.sdk_cli)
-        if ok and self.wait_mode('sdk', self.mode_timeout):
-            text = final_message
-        else:
-            text = f'{final_message}; kendali SDK belum kembali ({msg or self.function_mode})'
+        """Give the robot back to l1w_driver; IDLE only once function_mode=sdk is seen.
+
+        dog_task can ignore a control_right sent while ARC still holds roamer, so it is
+        retried every second until the driver reports sdk or handback_timeout runs out.
+        """
+        end = time.monotonic() + self.handback_timeout
+        msg = ''
+        while self.function_mode != 'sdk' and time.monotonic() < end:
+            _, msg = self.trigger(self.sdk_cli, timeout=2.0)
+            self.wait_mode('sdk', 1.0)
+        ok = self.function_mode == 'sdk'
         with self.lock:
-            self.resuming, self.message = False, text
+            self.resuming, self.handback_failed = False, not ok
+            self.message = final_message if ok else (
+                f'{final_message}; kendali SDK tidak kembali dalam '
+                f'{self.handback_timeout:.0f} dtk (function_mode={self.function_mode or "?"}, {msg})')
 
     # ------------------------------------------------------------------ loop
     def tick(self):
@@ -283,6 +293,8 @@ class ArcDockNode(Node):
                 threading.Thread(target=self.resume_sdk, args=(final,), daemon=True).start()
             elif op == 'dock' and phase == 'charging':
                 self.op = None
+            if phase == 'charging' and not self.resuming:
+                # Follows the dock live: power comes a few seconds after CHARGING starts.
                 self.message = 'di dock, mengisi' if st.get('charging') else 'di dock'
             resuming, message = self.resuming, self.message
         if not st.get('online') and not op and not resuming:
@@ -290,6 +302,8 @@ class ArcDockNode(Node):
             message = 'ARC tidak terhubung'
         state = docking_state(phase, st.get('arc_state_id'), bool(st.get('charging')), resuming,
                               st.get('op'))
+        if self.handback_failed and not resuming and state == S.IDLE:
+            state = S.FAILED        # ARC is done but the robot is still not back in SDK control
         self.publish(state, bool(st.get('charging')), message)
 
     def publish(self, state, charging, message):

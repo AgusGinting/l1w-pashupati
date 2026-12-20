@@ -47,7 +47,8 @@ accepts y +-0.8 m, yaw +-30 deg).
   pashupati.service). Test: `echo -n '{"cmd":"status","seq":1}' | nc -u -w1 127.0.0.1 47220`.
 - `arc_dock_node`: started by the Pashupati stack instead of `docking_node` on the L1W.
   Parameters: `bridge_host`, `bridge_port`, `robot_ns` (l1w), `control_timeout` (8 s),
-  `abort_timeout` (15 s), `charge_state_topic`.
+  `abort_timeout` (15 s), `handback_timeout` (10 s: `control_right` is retried every second
+  until `function_mode=sdk`; otherwise the state is FAILED), `charge_state_topic`.
 
 ## Vendor tuning (not in this repo; backups in ~/arc_backup on the Jetson)
 
