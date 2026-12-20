@@ -21,7 +21,7 @@ docking_node:
       max_range: 3.5 # the robot backs off past 2.5 m between attempts
       timeout_sec: 0.5
     goal:
-      distance: 0.685 # measured standing pre-sit; motor stop drops the body ~3 cm back to 0.715
+      distance: 0.725 # 0.685 sat at 0.674 (04:00), charging contact is seated 0.715: +4 cm
       lateral_offset: 0.0
       yaw_offset_deg: -1.0 # measured seated -0.94 deg
       direction: forward
