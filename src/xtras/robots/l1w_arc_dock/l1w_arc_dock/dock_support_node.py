@@ -153,6 +153,10 @@ class DockSupportNode(Node):
         self.create_service(Trigger, f'{robot_ns}/dock_power/off', self.srv_power_off,
                             callback_group=cb)
         self.cb = cb
+        # Permanent: destroying a subscription while the MultiThreadedExecutor waits on it
+        # crashed the node (InvalidHandle, 05:50:41). on_odom returns at once unless sitting.
+        self.sitting = False
+        self.create_subscription(Odometry, self.odom_topic, self.on_odom, 10, callback_group=cb)
         self.create_subscription(DiagnosticArray, f'{robot_ns}/diagnostics', self.on_diag, 10,
                                  callback_group=cb)
         self.stop_cli = self.create_client(
@@ -252,6 +256,8 @@ class DockSupportNode(Node):
         return False, f'timeout {self.power_timeout:.0f} s (power={power})'
 
     def on_odom(self, msg):
+        if not self.sitting:
+            return
         self.odom_seen = True
         now, tw = time.monotonic(), msg.twist.twist
         self.recent.append((now, abs(tw.linear.x), abs(tw.linear.y), abs(tw.angular.x),
@@ -325,9 +331,8 @@ class DockSupportNode(Node):
         still_start = time.monotonic()
         self.odom_seen, self.last_motion_t = False, still_start
         still_end = min(still_start + self.still_timeout, deadline - stop_room)
-        sub = self.create_subscription(Odometry, self.odom_topic, self.on_odom, 10,
-                                       callback_group=self.cb)
         still = False
+        self.sitting = True
         try:
             while time.monotonic() < still_end:
                 if self.odom_seen and time.monotonic() - self.last_motion_t >= self.still_hold:
@@ -336,7 +341,7 @@ class DockSupportNode(Node):
                 time.sleep(0.05)
             peaks = self.recent_peaks(self.still_hold)
         finally:
-            self.destroy_subscription(sub)   # odom at 50 Hz in Python costs CPU; only while sitting
+            self.sitting = False
         ok, why = self.trigger(self.stop_cli, max(0.5, deadline - time.monotonic()))
         if not ok and why.endswith(('tidak tersedia', 'tidak dijawab')):
             res.success, res.message = False, f'motor stop gagal: {why}'
