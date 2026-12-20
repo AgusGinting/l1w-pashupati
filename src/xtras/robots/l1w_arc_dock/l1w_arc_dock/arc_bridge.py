@@ -36,7 +36,9 @@ DOCKING, UNDOCKING = {4, 5, 6}, {8, 9}
 FAILED = {11, 12}
 STALE_S = 1.0          # arc_state comes at 10 Hz; older than this = ARC not running
 START_TIMEOUT_S = 8.0  # ARC waits 3 s before COARSE; give zenoh discovery margin
-FAILING_TIMEOUT_S = 60.0  # ARC can loop CHARGED_EXIT <-> FAILURE_CONTACT; stop it then
+# A normal post-failure back-off takes ~25 s; ARC can also loop CHARGED_EXIT (30 s timeout)
+# <-> FAILURE_CONTACT when the robot is no longer on the dock. Stop it after that.
+FAILING_TIMEOUT_S = 45.0
 
 
 def next_phase(phase, op, arc_id):

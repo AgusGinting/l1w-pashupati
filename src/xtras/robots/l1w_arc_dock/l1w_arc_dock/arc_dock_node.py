@@ -152,13 +152,11 @@ class ArcDockNode(Node):
     def on_control(self, msg):
         rising = msg.estop and not self.estop
         self.estop = msg.estop
-        if rising and self.op:
-            self.bridge.call('stop', 1.0)
-            with self.lock:
-                self.op, self.resuming = None, True
-            # Back to l1w_driver, so the mux's e-stop (zero command) is what the robot obeys.
-            threading.Thread(target=self.resume_sdk, args=('dihentikan e-stop',),
-                             daemon=True).start()
+        arc_busy = self.status.get('arc_state_id') not in (0, None)
+        if rising and (self.op or arc_busy or self.function_mode == 'roamer'):
+            # Stop ARC, then back to l1w_driver, so the mux's e-stop (zero command) is
+            # what the robot obeys.
+            self.start_abort('dihentikan e-stop')
 
     # ---------------------------------------------------------------- helpers
     def trigger(self, cli, timeout=3.0):
@@ -194,6 +192,34 @@ class ArcDockNode(Node):
             time.sleep(0.3)
         return False
 
+    def stop_arc(self, timeout):
+        """STOP until ARC is in STANDBY: one STOP is not always honoured mid-run, and after
+        a failure ARC can cycle CHARGED_EXIT <-> FAILURE_CONTACT on its own."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.bridge.call('stop', 1.0)
+            if self.wait_arc({0}, 2.0):
+                return True
+        return False
+
+    def start_handback(self, final_message, stop_first=False):
+        """Run (stop ARC and) resume_sdk in the background; one at a time."""
+        with self.lock:
+            if self.resuming:
+                return False
+            self.op, self.resuming = None, True
+
+        def run():
+            text = final_message
+            if stop_first and not self.stop_arc(self.abort_timeout):
+                text = f'{final_message}; ARC belum kembali STANDBY'
+            self.resume_sdk(text)
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def start_abort(self, final_message):
+        return self.start_handback(final_message, stop_first=True)
+
     # -------------------------------------------------------------- services
     def srv_dock(self, req, res):
         res.success, res.message = self.dock()
@@ -205,13 +231,17 @@ class ArcDockNode(Node):
         st = self.bridge.call('status', 1.0)
         if not st.get('online'):
             return False, f'ARC tidak terhubung ({st.get("reason") or "arc_state stale"})'
-        if self.op or st.get('phase') in ('docking', 'undocking', 'charging'):
+        if self.op or self.resuming or st.get('phase') in ('docking', 'undocking', 'charging'):
             return False, f'sedang {self.op or st.get("phase")}'
+        if st.get('arc_state_id') != 0:
+            # Check before taking roamer: a refused dock must not leave the robot in roamer.
+            return False, f'ARC belum STANDBY ({st.get("arc_state")}), coba lagi sebentar'
         ok, msg = self.take_roamer()
         if not ok:
             return False, msg
         rep = self.bridge.call('dock', 10.0)
         if not rep.get('ok'):
+            self.start_handback(f'dock ditolak ARC: {rep.get("reason")}')
             return False, f'ARC menolak dock: {rep.get("reason")}'
         with self.lock:
             self.op, self.message, self.handback_failed = 'dock', 'docking dimulai', False
@@ -229,26 +259,27 @@ class ArcDockNode(Node):
             return False, 'ARC tidak terhubung'
         if st.get('phase') == 'undocking' or self.op == 'undock' or self.resuming:
             return True, 'undock sudah berjalan'
-        if st.get('phase') == 'docking':
-            # Abort the approach first: ARC only accepts CHARGED_EXIT from STANDBY/CHARGING.
-            self.bridge.call('stop', 1.0)
-            if not self.wait_arc({0}, self.abort_timeout):
+        if st.get('arc_state_id') not in (0, 7):
+            # Abort the approach (or a failure cycle) first: ARC only accepts CHARGED_EXIT
+            # from STANDBY or CHARGING.
+            if not self.stop_arc(self.abort_timeout):
                 return False, 'ARC belum kembali STANDBY setelah dihentikan'
         ok, msg = self.take_roamer()
         if not ok:
             return False, msg
         rep = self.bridge.call('undock', 10.0)
         if not rep.get('ok'):
+            self.start_handback(f'undock ditolak ARC: {rep.get("reason")}')
             return False, f'ARC menolak undock: {rep.get("reason")}'
         with self.lock:
             self.op, self.message, self.handback_failed = 'undock', 'undock dimulai', False
         return True, 'undock dimulai'
 
     def srv_stop(self, req, res):
-        rep = self.bridge.call('stop', 1.0)
-        with self.lock:
-            self.op, self.message = None, 'dihentikan'
-        res.success, res.message = bool(rep.get('ok')), rep.get('reason') or 'dihentikan'
+        started = self.start_abort('dihentikan')
+        res.success = True
+        res.message = ('menghentikan ARC, lalu kendali kembali ke SDK' if started
+                       else 'penghentian sudah berjalan')
         return res
 
     def resume_sdk(self, final_message):
@@ -285,17 +316,19 @@ class ArcDockNode(Node):
         with self.lock:
             self.status = st
             op = self.op
-            if op and phase in ('done', 'failed'):
-                # The run ended: hand control back before reporting IDLE/FAILED.
-                self.op, self.resuming = None, True
+            end_run = op and phase in ('done', 'failed') and not self.resuming
+            if end_run:
                 final = ('undock selesai' if phase == 'done'
                          else f'gagal: {st.get("error") or st.get("reason") or phase}')
-                threading.Thread(target=self.resume_sdk, args=(final,), daemon=True).start()
             elif op == 'dock' and phase == 'charging':
                 self.op = None
             if phase == 'charging' and not self.resuming:
                 # Follows the dock live: power comes a few seconds after CHARGING starts.
                 self.message = 'di dock, mengisi' if st.get('charging') else 'di dock'
+        if end_run:
+            # The run ended: hand control back before reporting IDLE/FAILED.
+            self.start_handback(final)
+        with self.lock:
             resuming, message = self.resuming, self.message
         if not st.get('online') and not op and not resuming:
             phase = 'idle'          # ARC down while nothing runs is not a docking failure
