@@ -1,0 +1,52 @@
+diff --git a/dharma_localization/core/config.py b/dharma_localization/core/config.py
+index 7195957..d8f225a 100644
+--- a/dharma_localization/core/config.py
++++ b/dharma_localization/core/config.py
+@@ -81,6 +81,9 @@ class TagConfig:
+     )
+     auto_localize: bool = param(True, doc='while not localized: localize from any visible tag')
+     auto_correct: bool = param(True, doc='while localized: fuse visible tags through the gate')
++    replace_origin: bool = param(
++        False, doc='the first known tag replaces assume_start_origin (no gate): a start guess'
++    )
+     record_duration_sec: float = param(2.0, min=0.2, max=60.0, unit='s', doc='record_tags')
+     record_min_samples: int = param(5, min=1, max=1000, doc='detections needed per tag')
+     record_max_std_m: float = param(
+diff --git a/dharma_localization/core/localizer.py b/dharma_localization/core/localizer.py
+index 163dbc6..5030e70 100644
+--- a/dharma_localization/core/localizer.py
++++ b/dharma_localization/core/localizer.py
+@@ -136,6 +136,8 @@ class Localizer:
+             if not self.tag_config.auto_localize:
+                 return []
+             return self.localize(measurement, odom_base, now)
++        if self.tag_config.replace_origin and self.estimator.contributors == {'origin'}:
++            return self.localize(measurement, odom_base, now)  # the start origin was a guess
+         if not self.tag_config.auto_correct:
+             return []
+         return self.correct(measurement, odom_base, now)[1]
+diff --git a/test/unit/test_localizer.py b/test/unit/test_localizer.py
+index d5eeefe..23212b1 100644
+--- a/test/unit/test_localizer.py
++++ b/test/unit/test_localizer.py
+@@ -66,6 +66,20 @@ def test_explicit_localize_takes_a_far_consistent_tag():
+     assert loc.estimator.base_pose().to_array() == pytest.approx(far.to_array())
+ 
+ 
++def test_replace_origin_lets_the_first_tag_replace_the_start_guess():
++    """The robot started off the map origin: the first tag relocalizes, later ones are gated."""
++    loc = localizer(replace_origin=True)
++    loc.track(Pose2D(), 0.0)
++    loc.assume_origin(0.0)
++    far = Pose2D(0.5, -0.8, 0.4)
++    m = loc.measure_tag('base_map', BASE_CAM, cam_tag_seen_from(far), 1.0)
++    assert loc.on_tag(m, Pose2D(), 1.0)
++    assert loc.estimator.base_pose().to_array() == pytest.approx(far.to_array())
++    jump = Pose2D(3.0, 0.0, 0.0) @ far
++    m = loc.measure_tag('base_map', BASE_CAM, cam_tag_seen_from(jump), 2.0)
++    assert loc.on_tag(m, Pose2D(), 2.0) == [] and 'rejected' in loc.message
++
++
+ def test_correction_samples_step_without_ramp():
+     """#14 / T1: the old map->odom is stamped epsilon before the new one."""
+     loc = localizer()

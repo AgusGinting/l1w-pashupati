@@ -122,10 +122,14 @@ localization_node:
     estimator:
       max_sigma_xy: 100.0
       max_sigma_yaw_deg: 180.0
+    # The dock is the map's anchor: <site>/tags.json holds charging_dock as seen from the seated
+    # robot (map origin = sitting on the dock, where it boots). Seen while docking (its TF is
+    # fresh only then), it localizes after an odometry restart and replaces a start elsewhere.
     tag:
-      auto_localize: false
-      auto_correct: false
-      frames: [base_map]
+      auto_localize: true
+      auto_correct: true
+      replace_origin: true
+      frames: [base_map, charging_dock]
       camera_frame: front_camera_optical_frame
     assume_start_origin: true
 
