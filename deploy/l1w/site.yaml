@@ -1,0 +1,105 @@
+# Original Genisom L1W site file (robot@ubuntu-desktop /etc/pashupati/site.yaml, 2026-11-15).
+# Tokens are not carried over: teleop token regenerated on install.
+fastlio_mapping_node:
+  ros__parameters:
+    mapping:
+      extrinsic_est_en: false
+
+teleop_udp_node:
+  ros__parameters:
+    token: "change-me" # the same in the handheld
+    robot_commands: [stand_up, sit_down, emergency_stop, sdk_control_right]
+
+docking_node:
+  ros__parameters:
+    goal:
+      distance: 0.75 # placeholder, MEASURE
+    # DRY RUN; for real docking: hooks.sit [/l1w/sit_down], hooks.stand [/l1w/stand_up]
+    hooks:
+      sit: [""]
+      stand: [""]
+      charge: [""]
+      stop_charge: [""]
+    charge:
+      confirm_timeout_sec: 0.0
+
+health_monitor_node:
+  ros__parameters:
+    nodes:
+      expected: [/l1w/l1w_driver_node]
+
+rtsp_camera:
+  ros__parameters:
+    frame_id: front_camera_optical_frame
+    width: 1280
+    height: 720
+    max_fps: 20.0 # the node gate drops jittered frames: 20 gives ~15 fps from the 1080p stream
+    compressed_fps: 5.0
+    default_hfov_deg: 90.0
+
+control_mux_node:
+  ros__parameters:
+    field:
+      lateral_margin: 0.05
+
+obstacle_avoidance_node:
+  ros__parameters:
+    shared:
+      emergency_cone_deg: 40.0
+
+apriltag:
+  ros__parameters:
+    detector:
+      decimate: 1.0
+    tag:
+      ids: [0, 5]
+      frames: [charging_dock, base_map]
+      sizes: [0.15, 0.15]
+
+path_follower_node:
+  ros__parameters:
+    speed:
+      cruise: 0.35
+    low_battery: 0.25
+    path_shift:
+      clearance: 0.05
+    safety:
+      lateral_margin: 0.05
+
+anomaly_detector_node:
+  ros__parameters:
+    alarm_categories: [trash, spill, stain]
+
+fleet_uplink_node:
+  ros__parameters:
+    robot_id: genisom-l1w-01
+
+localization_node:
+  ros__parameters:
+    estimator:
+      max_sigma_xy: 100.0
+      max_sigma_yaw_deg: 180.0
+    tag:
+      auto_localize: false
+      auto_correct: false
+      frames: [base_map, charging_dock]
+      camera_frame: front_camera_optical_frame
+    assume_start_origin: true
+
+lidar_sector_node:
+  ros__parameters:
+    front:
+      fov_deg: 180.0
+      num_sectors: 32
+    safety:
+      num_sectors: 144
+    filter:
+      level_source: none
+      height_min: 0.12
+    memory:
+      enabled: false
+
+video_stream_node: # the handheld WebRTC video
+  ros__parameters:
+    max_width: 640
+    bitrate_kbps: 800

@@ -5,3 +5,7 @@
 	path = src/xtras/slam/fast_lio2
 	url = git@github.com:hku-mars/FAST_LIO.git
 	ignore = dirty
+[submodule "src/xtras/robots/genisom_l1w_ros2"]
+	path = src/xtras/robots/genisom_l1w_ros2
+	url = https://github.com/AgusGinting/l1w_ros2.git
+	branch = fix/mid360s-config
