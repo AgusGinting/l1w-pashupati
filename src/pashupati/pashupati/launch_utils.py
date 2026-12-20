@@ -10,6 +10,7 @@ from ament_index_python.packages import (
     get_package_prefix,
     get_package_share_directory,
 )
+from launch import Action
 from launch.actions import (
     DeclareLaunchArgument,
     ExecuteProcess,
@@ -22,6 +23,7 @@ from launch.launch_description_sources import (
     PythonLaunchDescriptionSource,
 )
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration
+from launch_ros.actions import Node
 
 from dharma_utils.ros.launch import group
 from pashupati import bringup, stack
@@ -47,6 +49,7 @@ ARGUMENTS = {
     'camera_url': ('CAMERA_URL', '', 'rtsp:// url of the camera (camera:=rtsp)'),
     'camera_topics': ('CAMERA_TOPICS', '/camera/camera/color', 'camera topic prefix'),
     'health': (None, 'true', 'start the health monitor'),
+    'docking': ('DOCKING', 'true', 'docking_node; false when the robot package docks the robot'),
     'inspection': ('INSPECTION', 'true', 'VLM inspection (anomaly_detector_node)'),
     'people': ('PEOPLE', 'true', 'person detection (person_detector_node)'),
     'ollama_url': ('OLLAMA_URL', '', 'Ollama server; empty: the inspection default'),
@@ -104,6 +107,7 @@ def options_of(arg, robot_params: str, sim: bool) -> stack.Options:
         camera_url=url,
         camera_topics=bringup.resolve_topics(arg('camera_topics')),
         health=bringup.truthy(arg('health')),
+        docking=bringup.truthy(arg('docking')),
         inspection=bringup.truthy(arg('inspection')),
         people=bringup.truthy(arg('people')),
         ollama_url=arg('ollama_url').strip(),
@@ -156,10 +160,32 @@ def isolated(actions: list):
     return group([*hidden, *actions], scoped=True, forwarding=False)
 
 
+class Without(Action):
+    """Run entity but none of the nodes it starts whose executable is in skip."""
+
+    def __init__(self, entity, skip):
+        super().__init__()
+        self.entity, self.skip = entity, tuple(skip)
+
+    def execute(self, context):
+        # A package launch has no switch per node: filter what it returns, at every level.
+        out = []
+        for e in self.entity.visit(context) or []:
+            if not isinstance(e, Node):
+                out.append(Without(e, self.skip))
+            elif e.node_executable not in self.skip:
+                out.append(e)
+        return out
+
+    def get_asyncio_future(self):
+        return self.entity.get_asyncio_future()
+
+
 def include_action(include: stack.Include):
     """Return a package launch in its own scope: only its explicit arguments reach it."""
     source = PythonLaunchDescriptionSource(share(include.package, 'launch', include.launch_file))
-    return isolated([IncludeLaunchDescription(source, launch_arguments=include.arguments.items())])
+    action = IncludeLaunchDescription(source, launch_arguments=include.arguments.items())
+    return isolated([Without(action, include.skip) if include.skip else action])
 
 
 def driver_action(value: str, options: stack.Options):

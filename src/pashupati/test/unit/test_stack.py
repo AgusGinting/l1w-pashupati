@@ -91,6 +91,16 @@ def test_node_names():
     assert '/fleet_uplink_node' not in sim
 
 
+def test_docking_off_leaves_only_the_docking_node_out():
+    assert all(i.skip == () for i in stack.compose(options()))
+    off = options(docking=False)
+    assert [(i.package, i.skip) for i in stack.compose(off) if i.skip] == [
+        ('dharma_navigation', ('docking_node',))
+    ]
+    names = stack.node_names(off)
+    assert '/docking_node' not in names and '/planner_node' in names
+
+
 def test_shipped_files_only_configure_known_nodes():
     known = stack.known_sections()
     for name in ('stack.yaml', 'sim.yaml', 'site.example.yaml'):

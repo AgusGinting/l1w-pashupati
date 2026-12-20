@@ -25,6 +25,7 @@ class Include:
     package: str
     launch_file: str
     arguments: dict = field(default_factory=dict)
+    skip: tuple = ()  # executables of that launch not to start
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class Options:
     camera_url: str = ''
     camera_topics: str = '/camera/camera/color'
     health: bool = True
+    docking: bool = True  # false: no docking_node (the robot package docks, e.g. l1w_arc_dock)
     teleop: bool = True
     video_port: str = ''  # MediaMTX WHEP port when it runs
     inspection: bool = True
@@ -98,6 +100,7 @@ FIDUCIAL_NODES = ('apriltag_throttle', 'apriltag')
 DETECTOR_NODES = {'apriltag': 'apriltag', 'aruco': 'aruco_detector_node'}
 INSPECTION_NODES = {'inspection': 'anomaly_detector_node', 'people': 'person_detector_node'}
 CAMERA_NODE = 'rtsp_camera'
+DOCKING_NODE = 'docking_node'
 SIM = ('dharma_sim', 'sim.launch.py', ('sim_robot_node',))
 # configurable but not started as a node of its own here
 OTHER_SECTIONS = ('odometry_gate', 'video_stream_node')
@@ -183,13 +186,20 @@ def components(o: Options) -> list[str]:
     return [name for name in COMPONENTS if wanted.get(name, True)]
 
 
+def skipped(o: Options) -> tuple:
+    """Return the nodes of the started components that must not run."""
+    return () if o.docking else (DOCKING_NODE,)
+
+
 def compose(o: Options) -> list[Include]:
     """Return the package launch files of the robot with their arguments."""
     arguments = component_arguments(o)
     out = []
     for name in components(o):
-        package, launch_file, _ = COMPONENTS[name]
-        out.append(Include(package, launch_file, non_empty({**common(o), **arguments[name]})))
+        package, launch_file, nodes = COMPONENTS[name]
+        skip = tuple(n for n in skipped(o) if n in nodes)
+        args = non_empty({**common(o), **arguments[name]})
+        out.append(Include(package, launch_file, args, skip))
     return out
 
 
@@ -204,7 +214,7 @@ def sim_include(o: Options, world: str = '', scenario: str = '', rviz: bool = Fa
 def node_names(o: Options, sim: bool = False) -> list[str]:
     """Return the fully qualified names of every node the bringup starts."""
     started = components(o)
-    names = [n for c in started for n in COMPONENTS[c][2]]
+    names = [n for c in started for n in COMPONENTS[c][2] if n not in skipped(o)]
     if not o.teleop and TELEOP_NODE in names:  # the bridge runs for the RTSP camera only
         names.remove(TELEOP_NODE)
     names += ESTIMATOR_NODES.get(o.odometry, ())

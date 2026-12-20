@@ -8,9 +8,10 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from launch import LaunchContext
-from launch.actions import GroupAction, IncludeLaunchDescription, LogInfo
+from launch import LaunchContext, LaunchDescription
+from launch.actions import GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
+from launch_ros.actions import Node
 import pytest
 import yaml
 
@@ -134,6 +135,29 @@ def test_merged_parameters_name_the_started_nodes(packages):
     sites = os.path.expanduser('~/.pashupati/sites')
     for node in stack.SITES_NODES:
         assert data[node]['ros__parameters']['sites_dir'] == sites, node
+
+
+def test_docking_off(packages):
+    actions = load_launch('robot.launch.py').launch_setup(context(webrtc='false', docking='false'))
+    params = merged_parameters(actions)[stack.HEALTH_NODE]['ros__parameters']
+    assert '/docking_node' not in params['nodes']['expected']
+    assert '/planner_node' in params['nodes']['expected']
+    wrapped = [s for g in actions if isinstance(g, GroupAction) for s in g.get_sub_entities()
+               if isinstance(s, launch_utils.Without)]  # fmt: skip
+    assert [w.skip for w in wrapped] == [('docking_node',)]
+
+
+def test_without_starts_every_node_but_the_skipped(packages):
+    nodes = [Node(package='p', executable=n, name=n) for n in ('planner_node', 'docking_node')]
+    description = LaunchDescription([OpaqueFunction(function=lambda context: nodes)])
+    pending, started, ctx = [launch_utils.Without(description, ('docking_node',))], [], context()
+    while pending:  # the launch service's walk: visit every entity, nodes start
+        entity = pending.pop(0)
+        if isinstance(entity, Node):
+            started.append(entity.node_executable)
+        else:
+            pending += entity.visit(ctx) or []
+    assert started == ['planner_node']
 
 
 def test_params_file_overrides_the_stack_file(packages, tmp_path):
