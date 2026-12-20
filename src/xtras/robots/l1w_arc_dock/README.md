@@ -1,8 +1,44 @@
 # l1w_arc_dock
 
-Docking and charging for the Genisom L1W, using the vendor ARC that ships on the robot.
-Pashupati calls the same `docking/*` services as on other robots; this package replaces
-`docking_node` on the L1W.
+Docking and charging for the Genisom L1W. Two modes, switched with
+`sudo scripts/dock_mode.sh arc|sdk|status` (robot idle, not docked):
+
+- **sdk** (preferred): Pashupati's dharma `docking_node` drives the robot in SDK control, as
+  on other robots. This package only supplies what it needs on the L1W: the dock tag as a TF
+  frame (the vendor AprilTag pose, already calibrated to the dock) and the charge hooks
+  (`arc_platform` powers the dock). The robot never leaves SDK control, so there is no
+  roamer handover, and the mux's e-stop, protective field and arming stay in force.
+- **arc**: the vendor ARC state machine aligns and walks onto the dock in roamer control;
+  `arc_dock_node` serves `docking/*` for it. Kept as the fallback; described further below.
+
+## SDK mode
+
+```
+dharma docking_node (/docking/*) --control/nav_cmd_vel--> control_mux --> /l1w/cmd_vel (SDK)
+   | tag TF 'charging_dock'                    hooks: sit /l1w/sit_down, stand /l1w/stand_up
+   |                                                  charge /l1w/dock_power/on, stop_charge .../off
+dock_support_node --UDP 127.0.0.1:47220--> arc_bridge --mode sdk (vendor zenoh, domain 24)
+                                              |-> /arc/perception_mode_cmd -> apriltag_localization
+                                              |<- /arc/perception_dock_pose
+                                              |-> /arc/arc_state 6, 7, 8   -> arc_platform (dock)
+```
+
+- `arc_state_machine` and `charging_alignment_server` are off (`dock_mode.sh sdk`), so
+  `arc_bridge` is the only publisher of `/arc/arc_state`; it refuses to power the dock if it
+  sees another one.
+- The tag TF is anchored on the camera: `front_camera_optical_frame -> arc_dockbase` is
+  `inv(T_vbase_cam) * T_vbase_dockbase`, so the vendor's own baselink origin (which differs
+  from Pashupati's base_link) cancels out. `arc_dockbase -> charging_dock` is the inverse of the
+  dock calibration `T_tag_dockbase`.
+- `config/l1w_docking_sdk.yaml` holds the proposed `docking_node` and `dock_support_node`
+  parameters; the goal pose comes from the dock calibration (ARC's pre-sit pose).
+- Charge hooks: `dock_power/on` publishes `arc_state` 6 (arc_platform checks the electrodes,
+  dock CONTACT) then 7 (arc_platform sends CHARGING over BLE, dock CHARGING);
+  `dock_power/off` publishes 8 (dock FINISHED, power off) then 0. `docking_node` confirms
+  charging from `/l1w/battery` (`power_supply_status`), so a battery whose BMS refuses current
+  (seen when it is hot, about 46 C) is reported, not hidden.
+
+## ARC mode
 
 ```
 handheld / NETRA -> /docking/dock, /docking/undock (Trigger, Pashupati domain 0)

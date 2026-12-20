@@ -13,6 +13,16 @@ caller's job (l1w_driver).
   req: {"cmd": "dock"|"undock"|"stop"|"status", "seq": N}
   rep: {"ok", "seq", "phase", "arc_state", "arc_state_id", "dock_state",
         "charging", "error", "age", "reason"}
+
+--mode sdk (the "pile" mode): the vendor arc_state_machine and
+charging_alignment_server are disabled and Pashupati's docking_node drives the
+robot in SDK control. The bridge then owns /arc/arc_state (10 Hz, STANDBY unless
+powering the dock) and /arc/perception_mode_cmd, so that apriltag_localization
+publishes /arc/perception_dock_pose and arc_platform powers the dock:
+
+  req: {"cmd": "perception", "on": bool} | "power_on" | "power_off" | "stop" | "status"
+  rep: {"ok", "seq", "reason", "mode": "sdk", "online", "dock_state", "power",
+        "error", "arc_state_published", "perception": {...} | null}
 """
 import argparse
 import json
@@ -39,6 +49,20 @@ START_TIMEOUT_S = 8.0  # ARC waits 3 s before COARSE; give zenoh discovery margi
 # A normal post-failure back-off takes ~25 s; ARC can also loop CHARGED_EXIT (30 s timeout)
 # <-> FAILURE_CONTACT when the robot is no longer on the dock. Stop it after that.
 FAILING_TIMEOUT_S = 45.0
+
+# ---- SDK ("pile") mode -------------------------------------------------------------
+SDK_ONLY_CMDS = ('perception', 'power_on', 'power_off')
+ARC_STANDBY, ARC_DOCK_CONTACT, ARC_CHARGING, ARC_CHARGED_EXIT = 0, 6, 7, 8
+DOCK_CONTACT, DOCK_CHARGING = 1, 2
+DOCK_OFF = (0, 4, 5)            # STANDBY, FINISHED, PASSIVE: the dock is not powering
+CONTACT_TIMEOUT_S = 10.0        # arc_platform checks the negative electrode in DOCK_CONTACT
+POWER_TIMEOUT_S = 10.0          # ...and powers the pins on the switch to CHARGING
+OFF_TIMEOUT_S = 8.0
+LOST_AFTER_S = 3.0              # dock out of CHARGING this long while on: charging lost
+DOCK_STALE_S = 2.0
+POSE_FRESH_S = 0.5
+PERCEPTION_OFF_REPEATS = 5      # STANDBY sent this many times when perception is switched off
+POWERING = ('contact_wait', 'on_wait', 'on', 'lost')
 
 
 def next_phase(phase, op, arc_id):
@@ -151,6 +175,8 @@ class Bridge:
     def handle(self, req):
         cmd = req.get('cmd')
         ok, reason = True, ''
+        if cmd in SDK_ONLY_CMDS:
+            return self.status(req.get('seq'), False, 'WRONG_MODE arc')
         if cmd == 'dock':
             ok, reason = self.start('dock', SEC_COARSE, allowed={0})
         elif cmd == 'undock':
@@ -180,6 +206,246 @@ class Bridge:
                 'age': round(age, 2) if age is not None else None,
                 'online': age is not None and age < STALE_S,
             }
+
+
+class PowerSequence:
+    """Which ARC state to publish so arc_platform powers / unpowers the dock. Pure.
+
+    arc_platform (Firefly) reacts to /arc/arc_state: in DOCK_CONTACT it checks the
+    negative electrode and reports dock CONTACT; on the switch to CHARGING it sends
+    DOG_LYING_DOWN over BLE and reports dock CHARGING once the pins are live; in
+    CHARGED_EXIT it reports FINISHED and powers off; back in STANDBY it goes passive.
+    """
+
+    def __init__(self, contact_timeout=CONTACT_TIMEOUT_S, power_timeout=POWER_TIMEOUT_S,
+                 off_timeout=OFF_TIMEOUT_S, lost_after=LOST_AFTER_S):
+        self.contact_timeout, self.power_timeout = contact_timeout, power_timeout
+        self.off_timeout, self.lost_after = off_timeout, lost_after
+        self.power, self.error, self.arc = 'off', '', ARC_STANDBY
+        self.t0 = 0.0
+        self.left_t = None          # when the dock left CHARGING while on
+
+    def request_on(self, now, blocked=''):
+        """Start powering the dock; refused while blocked (e.g. ARC still running)."""
+        if blocked:
+            return False, blocked
+        if self.power in POWERING:
+            return True, f'already {self.power}'
+        self.power, self.error, self.arc, self.t0 = 'contact_wait', '', ARC_DOCK_CONTACT, now
+        self.left_t = None
+        return True, ''
+
+    def request_off(self, now):
+        if self.power in ('off', 'error') and self.arc == ARC_STANDBY:
+            return True, f'already {self.power}'
+        self.power, self.arc, self.t0 = 'off_wait', ARC_CHARGED_EXIT, now
+        return True, ''
+
+    def abort(self, error):
+        """Back to STANDBY at once (another /arc/arc_state publisher appeared)."""
+        if self.power in POWERING + ('off_wait',):
+            self.power = 'error'
+        self.error, self.arc = error, ARC_STANDBY
+
+    def step(self, now, dock):
+        """Advance with the latest dock state (None: unknown or stale)."""
+        p = self.power
+        if p == 'contact_wait':
+            if dock in (DOCK_CONTACT, DOCK_CHARGING):
+                self.power, self.arc, self.t0 = 'on_wait', ARC_CHARGING, now
+            elif now - self.t0 > self.contact_timeout:
+                self.power, self.error, self.arc = 'error', 'NO_CONTACT', ARC_STANDBY
+        elif p == 'on_wait':
+            if dock == DOCK_CHARGING:
+                self.power, self.left_t = 'on', None
+            elif now - self.t0 > self.power_timeout:
+                self.power, self.error, self.arc = 'error', 'NO_POWER', ARC_STANDBY
+        elif p in ('on', 'lost'):
+            # Keep CHARGING either way: dropping it would make arc_platform go passive.
+            if dock == DOCK_CHARGING:
+                self.power, self.left_t = 'on', None
+            else:
+                self.left_t = self.left_t if self.left_t is not None else now
+                if now - self.left_t > self.lost_after:
+                    self.power = 'lost'
+        elif p == 'off_wait':
+            if dock in DOCK_OFF:
+                self.power, self.arc = 'off', ARC_STANDBY
+            elif now - self.t0 > self.off_timeout:
+                self.power, self.error, self.arc = 'off', 'DOCK_DID_NOT_FINISH', ARC_STANDBY
+        else:
+            self.arc = ARC_STANDBY
+        return self.arc, self.power, self.error
+
+
+class SdkCore:
+    """SDK-mode state and the UDP protocol, without ROS (the node feeds it)."""
+
+    def __init__(self, contact_timeout=CONTACT_TIMEOUT_S, power_timeout=POWER_TIMEOUT_S):
+        self.lock = threading.Lock()
+        self.seq = PowerSequence(contact_timeout, power_timeout)
+        self.dock_id, self.dock_t = None, None
+        self.pose, self.pose_t = None, None       # latest perception sample
+        self.perception_on = False
+        self.perception_off_left = 0
+        self.checked = False                       # publisher count looked at once
+        self.conflict = False                      # another /arc/arc_state publisher
+        self.arc_published = None
+
+    # ---- inputs (ROS callbacks / timers) ----
+    def on_dock(self, state, now):
+        with self.lock:
+            self.dock_id, self.dock_t = state, now
+
+    def on_pose(self, pose, now):
+        with self.lock:
+            self.pose, self.pose_t = pose, now
+
+    def set_publishers(self, count):
+        """count includes our own publisher: more than one means arc_state_machine runs."""
+        with self.lock:
+            self.checked = True
+            self.conflict = count > 1
+            if self.conflict:
+                self.seq.abort('ARC_STATE_MACHINE_RUNNING')
+
+    def dock_fresh(self, now):
+        return self.dock_t is not None and now - self.dock_t < DOCK_STALE_S
+
+    def tick_arc(self, now):
+        """ARC state to publish now, or None (not checked yet, or another publisher owns it:
+        publishing over a running ARC would make arc_platform drop a real charge)."""
+        with self.lock:
+            dock = self.dock_id if self.dock_fresh(now) else None
+            arc, _, _ = self.seq.step(now, dock)
+            if not self.checked or self.conflict:
+                return None
+            self.arc_published = arc
+            return arc
+
+    def tick_perception(self):
+        """Perception mode to publish now (1 RUNNING, 0 STANDBY) or None."""
+        with self.lock:
+            if self.perception_on:
+                return 1
+            if self.perception_off_left > 0:
+                self.perception_off_left -= 1
+                return 0
+            return None
+
+    # ---- protocol ----
+    def handle(self, req, now):
+        cmd = req.get('cmd')
+        ok, reason = True, ''
+        with self.lock:
+            if cmd == 'perception':
+                on = req.get('on')
+                if not isinstance(on, bool):
+                    ok, reason = False, 'BAD_REQUEST "on" must be true or false'
+                else:
+                    self._set_perception(on)
+            elif cmd == 'power_on':
+                blocked = ('ARC_STATE_MACHINE_RUNNING' if self.conflict
+                           else 'NOT_READY publisher check pending' if not self.checked else '')
+                ok, reason = self.seq.request_on(now, blocked)
+            elif cmd == 'power_off':
+                ok, reason = self.seq.request_off(now)
+            elif cmd == 'stop':
+                ok, reason = self.seq.request_off(now)
+                self._set_perception(False)
+            elif cmd in ('dock', 'undock'):
+                ok, reason = False, 'WRONG_MODE sdk'
+            elif cmd != 'status':
+                ok, reason = False, f'UNKNOWN_CMD {cmd!r}'
+        return self.status(req.get('seq'), ok, reason, now)
+
+    def _set_perception(self, on):
+        if self.perception_on and not on:
+            self.perception_off_left = PERCEPTION_OFF_REPEATS
+        self.perception_on = on
+
+    def status(self, seq, ok, reason, now):
+        with self.lock:
+            perception = None
+            if self.pose is not None:
+                age = now - self.pose_t
+                perception = dict(self.pose, on=self.perception_on, age=round(age, 3),
+                                  fresh=self.perception_on and age < POSE_FRESH_S)
+            elif self.perception_on:
+                perception = {'on': True, 'fresh': False, 'age': None, 'frame': None,
+                              'tag_id': None, 'confidence': None, 'stamp_ns': None,
+                              'pose': None}
+            return {
+                'ok': ok, 'seq': seq, 'reason': reason, 'mode': 'sdk',
+                'online': self.dock_fresh(now),
+                'dock_state': DOCK_STATES.get(self.dock_id, 'UNKNOWN'),
+                'power': self.seq.power,
+                'error': self.seq.error,
+                'arc_state_published': self.arc_published,
+                'perception': perception,
+            }
+
+
+def pose_dict(msg):
+    """DockPoseStamped -> the 'perception' fields of the status reply."""
+    p, q = msg.current_pose.position, msg.current_pose.orientation
+    st = msg.header.stamp
+    return {
+        'frame': msg.header.frame_id, 'tag_id': int(msg.tag_id),
+        'confidence': float(msg.confidence),
+        'stamp_ns': int(st.sec) * 1_000_000_000 + int(st.nanosec),
+        'pose': {'x': p.x, 'y': p.y, 'z': p.z, 'qx': q.x, 'qy': q.y, 'qz': q.z, 'qw': q.w},
+    }
+
+
+class SdkBridge:
+    """ROS side of SDK mode: publishes /arc/arc_state and /arc/perception_mode_cmd."""
+
+    def __init__(self, node, msgs, core):
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+        self.node, self.m, self.core = node, msgs, core
+        be = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
+                        durability=DurabilityPolicy.VOLATILE)
+        self.arc_pub = node.create_publisher(msgs.ArcState, '/arc/arc_state', be)
+        self.perc_pub = node.create_publisher(msgs.ArcModuleCmd, '/arc/perception_mode_cmd', be)
+        node.create_subscription(msgs.DockState, '/arc/dock_state',
+                                 lambda m: core.on_dock(m.state, time.monotonic()), be)
+        node.create_subscription(msgs.DockPoseStamped, '/arc/perception_dock_pose',
+                                 lambda m: core.on_pose(pose_dict(m), time.monotonic()), be)
+        node.create_timer(0.1, self.tick_arc)
+        node.create_timer(0.05, self.tick_perception)
+        node.create_timer(2.0, self.check_publishers)
+        self.check_publishers()
+
+    def check_publishers(self):
+        n = self.node.count_publishers('/arc/arc_state')
+        was = self.core.conflict
+        self.core.set_publishers(n)
+        if self.core.conflict and not was:
+            self.node.get_logger().error(
+                f'{n} publishers on /arc/arc_state: arc_state_machine still runs; '
+                'not publishing (switch with dock_mode.sh sdk)')
+
+    def tick_arc(self):
+        arc = self.core.tick_arc(time.monotonic())
+        if arc is None:
+            return
+        m = self.m.ArcState()
+        m.stamp = self.node.get_clock().now().to_msg()
+        m.state, m.tag_id = arc, 0
+        self.arc_pub.publish(m)
+
+    def tick_perception(self):
+        mode = self.core.tick_perception()
+        if mode is None:
+            return
+        m = self.m.ArcModuleCmd()
+        m.stamp = self.node.get_clock().now().to_msg()
+        m.tag_id, m.mode = 0, mode
+        self.perc_pub.publish(m)
+
+    def handle(self, req):
+        return self.core.handle(req, time.monotonic())
 
 
 def serve(bridge, bind, port):
@@ -236,6 +502,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--bind', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=47220)
+    ap.add_argument('--mode', choices=('arc', 'sdk'), default='arc',
+                    help='arc: drive the vendor ARC; sdk: own /arc/arc_state for arc_platform')
+    ap.add_argument('--contact-timeout', type=float, default=CONTACT_TIMEOUT_S)
+    ap.add_argument('--power-timeout', type=float, default=POWER_TIMEOUT_S)
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -249,9 +519,12 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: os._exit(0))
     node = rclpy.create_node('l1w_arc_bridge')
-    bridge = Bridge(node, msgs)
+    if a.mode == 'sdk':
+        bridge = SdkBridge(node, msgs, SdkCore(a.contact_timeout, a.power_timeout))
+    else:
+        bridge = Bridge(node, msgs)
     threading.Thread(target=serve, args=(bridge, a.bind, a.port), daemon=True).start()
-    node.get_logger().info(f'l1w_arc_bridge on udp {a.bind}:{a.port}')
+    node.get_logger().info(f'l1w_arc_bridge ({a.mode} mode) on udp {a.bind}:{a.port}')
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

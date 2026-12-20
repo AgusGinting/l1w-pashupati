@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""dock_support_node: what dharma docking_node needs on the L1W in SDK mode.
+
+dharma docking_node drives the robot (SDK control, through the mux) as on other robots.
+This node supplies the two L1W-specific pieces, through arc_bridge (UDP JSON on localhost,
+because the vendor stack lives on another RMW and domain):
+
+  tag TF   front_camera_optical_frame -> arc_dockbase -> charging_dock, from the vendor's
+           calibrated AprilTag pose (perception is switched on only while docking needs it)
+  hooks    /l1w/dock_power/on|off (std_srvs/Trigger) -> arc_platform powers the dock
+
+It never commands motion or control right, and sends ARC nothing but perception and power.
+"""
+import json
+import socket
+import threading
+import time
+
+import rclpy
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+
+from geometry_msgs.msg import TransformStamped
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from dharma_interfaces.msg import DockingStatus
+
+from l1w_arc_dock import dock_geometry as g
+
+S = DockingStatus
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                     reliability=ReliabilityPolicy.RELIABLE)
+PERCEPTION_RESEND_S = 2.0  # while on: a restarted bridge picks perception up again
+POWER_FAILED = ('error', 'lost')
+REASONS = {  # bridge error code -> what the operator reads in the hook result
+    'NO_CONTACT': 'kutub dock tidak menyentuh',
+    'NO_POWER': 'dock tidak menyala setelah kontak',
+    'ARC_STATE_MACHINE_RUNNING': 'arc_state_machine vendor masih jalan (dock_mode.sh sdk)',
+    'NOT_READY': 'arc_bridge belum selesai memeriksa publisher /arc/arc_state',
+    'BRIDGE_UNREACHABLE': 'arc_bridge tidak terjangkau',
+}
+
+
+def charge_state(state, power):
+    """/l1w/charge_state (driver contract: idle|docking|charging|undocking|error)."""
+    if state == S.FAILED or power in POWER_FAILED:
+        return 'error'
+    if state == S.UNDOCKING:
+        return 'undocking'
+    if power == 'on':
+        return 'charging'
+    if state == S.IDLE:
+        return 'idle'
+    return 'docking'
+
+
+def reason_text(rep):
+    """Short operator text for a failed bridge reply."""
+    code = (rep.get('error') or rep.get('reason') or 'unknown').strip()
+    head = code.split()[0] if code else 'unknown'
+    return f'{code}: {REASONS[head]}' if head in REASONS else code
+
+
+class Bridge:
+    """UDP JSON client for arc_bridge; one socket per call keeps threads apart."""
+
+    def __init__(self, host, port):
+        self.addr = (host, port)
+        self.seq = 0
+        self.lock = threading.Lock()
+
+    def call(self, cmd, timeout, **fields):
+        with self.lock:
+            self.seq += 1
+            seq = self.seq
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            s.sendto(json.dumps(dict(fields, cmd=cmd, seq=seq)).encode(), self.addr)
+            while True:
+                rep = json.loads(s.recvfrom(65535)[0])
+                if rep.get('seq') == seq:
+                    return rep
+        except (OSError, ValueError) as e:
+            return {'ok': False, 'error': f'BRIDGE_UNREACHABLE {e}', 'online': False}
+        finally:
+            s.close()
+
+
+class DockSupportNode(Node):
+    def __init__(self):
+        super().__init__('dock_support_node')
+        p = self.declare_parameter
+        self.bridge = Bridge(p('bridge_host', '127.0.0.1').value, p('bridge_port', 47220).value)
+        self.camera_frame = p('camera_frame', 'front_camera_optical_frame').value
+        self.dockbase_frame = p('dockbase_frame', 'arc_dockbase').value
+        self.tag_frame = p('tag_frame', 'charging_dock').value
+        self.T_vbase_cam = g.from_rows(p('T_vbase_cam', g.T_VBASE_CAM).value)
+        T_tag_dockbase = g.from_rows(p('T_tag_dockbase', g.T_TAG_DOCKBASE).value)
+        rate = float(p('poll_rate', 20.0).value)
+        self.perception_states = set(p('perception_states', [1, 2, 3, 4, 5, 9]).value)
+        self.power_timeout = float(p('power_timeout', 25.0).value)
+        robot_ns = '/' + p('robot_ns', 'l1w').value.strip('/')
+
+        cb = ReentrantCallbackGroup()
+        self.lock = threading.Lock()
+        self.dock_state = S.IDLE
+        self.power = 'off'
+        self.want_perception = False
+        self.sent_perception, self.sent_at = None, 0.0
+        self.last_charge = None
+        self.last_stamp_ns = None
+
+        self.tf = TransformBroadcaster(self)
+        static = StaticTransformBroadcaster(self)
+        static.sendTransform(self.transform(
+            self.dockbase_frame, self.tag_frame, g.dockbase_to_tag(T_tag_dockbase),
+            self.get_clock().now().to_msg()))
+        self.charge_pub = self.create_publisher(String, f'{robot_ns}/charge_state', LATCHED)
+        self.create_subscription(DockingStatus, p('docking_status_topic', '/docking/status').value,
+                                 self.on_docking, LATCHED, callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/dock_power/on', self.srv_power_on,
+                            callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/dock_power/off', self.srv_power_off,
+                            callback_group=cb)
+        self.create_timer(1.0 / rate, self.tick, callback_group=cb)
+        self.get_logger().info(
+            f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
+            f'hooks {robot_ns}/dock_power/on|off, bridge {self.bridge.addr}')
+
+    # ---------------------------------------------------------------- helpers
+    def transform(self, parent, child, m, stamp):
+        x, y, z, qx, qy, qz, qw = g.to_xyz_quat(m)
+        t = TransformStamped()
+        t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, parent, child
+        t.transform.translation.x, t.transform.translation.y = float(x), float(y)
+        t.transform.translation.z = float(z)
+        t.transform.rotation.x, t.transform.rotation.y = float(qx), float(qy)
+        t.transform.rotation.z, t.transform.rotation.w = float(qz), float(qw)
+        return t
+
+    def stamp_of(self, stamp_ns):
+        """The detection time (same machine clock as the vendor node); now if missing/odd."""
+        now = self.get_clock().now()
+        if not stamp_ns:
+            return now.to_msg()
+        age = (now.nanoseconds - int(stamp_ns)) * 1e-9
+        return Time(nanoseconds=int(stamp_ns)).to_msg() if -0.5 < age < 2.0 else now.to_msg()
+
+    # ---------------------------------------------------------------- inputs
+    def on_docking(self, msg):
+        with self.lock:
+            self.dock_state = int(msg.state)
+            self.want_perception = self.dock_state in self.perception_states
+
+    # ---------------------------------------------------------------- loop
+    def tick(self):
+        now = time.monotonic()
+        with self.lock:
+            want = self.want_perception
+        if want != self.sent_perception or (want and now - self.sent_at > PERCEPTION_RESEND_S):
+            rep = self.bridge.call('perception', 0.3, on=want)
+            if rep.get('ok'):
+                if want != self.sent_perception:
+                    self.get_logger().info(f'perception {"on" if want else "off"}')
+                self.sent_perception, self.sent_at = want, now
+        st = self.bridge.call('status', 0.3)
+        per = st.get('perception') or {}
+        pose = per.get('pose')
+        if per.get('fresh') and pose and per.get('stamp_ns') != self.last_stamp_ns:
+            self.last_stamp_ns = per.get('stamp_ns')  # one TF per detection, not per poll
+            try:
+                T_vbase_dockbase = g.from_xyz_quat(
+                    pose['x'], pose['y'], pose['z'], pose['qx'], pose['qy'], pose['qz'], pose['qw'])
+            except (KeyError, TypeError, ValueError) as e:
+                self.get_logger().warning(f'bad perception pose from the bridge: {e}',
+                                          throttle_duration_sec=5.0)
+            else:
+                self.tf.sendTransform(self.transform(
+                    self.camera_frame, self.dockbase_frame,
+                    g.cam_to_dockbase(self.T_vbase_cam, T_vbase_dockbase),
+                    self.stamp_of(per.get('stamp_ns'))))
+        if st.get('online') is not False and 'power' in st:
+            with self.lock:
+                self.power = st['power']
+        with self.lock:
+            value = charge_state(self.dock_state, self.power)
+        if value != self.last_charge:
+            self.last_charge = value
+            self.charge_pub.publish(String(data=value))
+
+    # -------------------------------------------------------------- services
+    def run_power(self, cmd, target):
+        rep = self.bridge.call(cmd, 2.0)
+        if not rep.get('ok'):
+            return False, reason_text(rep)
+        # 'lost' only fails a power-on; switching off from a lost charge is still a success
+        failed = POWER_FAILED if target == 'on' else ('error',)
+        end = time.monotonic() + self.power_timeout
+        power = None
+        while time.monotonic() < end:
+            st = self.bridge.call('status', 1.0)
+            power = st.get('power')
+            if power == target:
+                return True, ''
+            if power in failed:
+                return False, reason_text(st)
+            time.sleep(0.2)
+        return False, f'timeout {self.power_timeout:.0f} s (power={power})'
+
+    def srv_power_on(self, req, res):
+        ok, why = self.run_power('power_on', 'on')
+        res.success, res.message = ok, 'dock ON, mengisi' if ok else f'dock gagal ON: {why}'
+        self.get_logger().info(f'dock_power/on: {res.message}')
+        return res
+
+    def srv_power_off(self, req, res):
+        ok, why = self.run_power('power_off', 'off')
+        res.success, res.message = ok, 'dock OFF' if ok else f'dock gagal OFF: {why}'
+        self.get_logger().info(f'dock_power/off: {res.message}')
+        return res
+
+
+def main():
+    rclpy.init()
+    node = DockSupportNode()
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

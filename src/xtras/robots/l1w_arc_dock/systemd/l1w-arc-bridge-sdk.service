@@ -1,0 +1,22 @@
+[Unit]
+Description=L1W ARC bridge, SDK mode (owns /arc/arc_state + /arc/perception_mode_cmd; UDP 127.0.0.1:47220)
+# SDK mode: arc_state_machine and charging_alignment_server are off (dock_mode.sh sdk) and this
+# bridge drives arc_platform and apriltag_localization for Pashupati's docking_node.
+# Only one of l1w-arc-bridge / l1w-arc-bridge-sdk runs at a time (same UDP port).
+Conflicts=l1w-arc-bridge.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=robot
+Environment=WS=/home/robot/dev/Pashupati
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+Environment=PYTHONUNBUFFERED=1
+# Only the vendor ROS install is sourced (robots_dog_msgs); arc_bridge.py is standalone.
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && exec python3 "$WS/install/l1w_arc_dock/share/l1w_arc_dock/arc_bridge.py" --mode sdk --bind 127.0.0.1 --port 47220'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
