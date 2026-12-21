@@ -17,10 +17,12 @@ import math
 import socket
 import threading
 import time
+import traceback
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import (ExternalShutdownException, MultiThreadedExecutor,
+                             SingleThreadedExecutor)
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
@@ -30,7 +32,8 @@ from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformListener
+from tf2_msgs.msg import TFMessage
+from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster
 from dharma_interfaces.msg import (DockingStatus, LocalizationStatus, NavigationStatus,
                                    SiteStatus, Waypoint)
 from dharma_interfaces.srv import GoTo, SetPath
@@ -46,6 +49,10 @@ PASSIVE_CM = ('emergency_stop',)
 UP_CM = ('move', 'balance_stand')   # stood up and holding (standing reports 'move')
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      reliability=ReliabilityPolicy.RELIABLE)
+TF_QOS = QoSProfile(depth=1000, durability=DurabilityPolicy.VOLATILE,
+                    reliability=ReliabilityPolicy.RELIABLE)
+TF_STATIC_QOS = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                           reliability=ReliabilityPolicy.RELIABLE)
 PERCEPTION_RESEND_S = 2.0  # while on: a restarted bridge picks perception up again
 POWER_FAILED = ('error', 'lost')
 REASONS = {  # bridge error code -> what the operator reads in the hook result
@@ -81,6 +88,27 @@ def reason_text(rep):
     code = (rep.get('error') or rep.get('reason') or 'unknown').strip()
     head = code.split()[0] if code else 'unknown'
     return f'{code}: {REASONS[head]}' if head in REASONS else code
+
+
+def side_node(context, name):
+    """A node outside the MultiThreadedExecutor (no remaps, parameters or rosout of its own).
+
+    Waking that executor per message was most of this node's CPU. Odom (dock_sit only) and TF
+    (go home only) wait in DDS on side nodes until taken, the status inputs get a cheap executor
+    of their own. Subscriptions stay permanent: destroying one an executor waits on crashed the
+    node (InvalidHandle, 05:50:41)."""
+    return rclpy.create_node(name, context=context, use_global_arguments=False,
+                             start_parameter_services=False, enable_rosout=False)
+
+
+def take_all(sub, raw=False):
+    """Yield the queued messages of a subscription on an unspun side node, oldest first."""
+    while True:
+        with sub.handle:
+            taken = sub.handle.take_message(sub.msg_type, raw)
+        if taken is None:
+            return
+        yield taken[0]
 
 
 class Bridge:
@@ -162,19 +190,29 @@ class DockSupportNode(Node):
             self.dockbase_frame, self.tag_frame, g.dockbase_to_tag(T_tag_dockbase),
             self.get_clock().now().to_msg()))
         self.charge_pub = self.create_publisher(String, f'{robot_ns}/charge_state', LATCHED)
-        self.create_subscription(DockingStatus, p('docking_status_topic', '/docking/status').value,
-                                 self.on_docking, LATCHED, callback_group=cb)
+        # status inputs (docking and navigation status at 20 Hz): spin_inputs, from the end of
+        # __init__ (the callbacks need every attribute)
+        self.inputs = side_node(self.context, 'dock_support_inputs')
+        self.inputs_exec = SingleThreadedExecutor(context=self.context)
+        self.inputs_exec.add_node(self.inputs)
+        listen = self.inputs.create_subscription
+        listen(DockingStatus, p('docking_status_topic', '/docking/status').value,
+               self.on_docking, LATCHED)
         self.create_service(Trigger, f'{robot_ns}/dock_power/on', self.srv_power_on,
                             callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_power/off', self.srv_power_off,
                             callback_group=cb)
         self.cb = cb
-        # Permanent: destroying a subscription while the MultiThreadedExecutor waits on it
-        # crashed the node (InvalidHandle, 05:50:41). on_odom returns at once unless sitting.
+        # odom: on a side node spun only by dock_sit (one at a time: odom_lock); on_odom returns
+        # at once unless sitting
         self.sitting = False
-        self.create_subscription(Odometry, self.odom_topic, self.on_odom, 10, callback_group=cb)
-        self.create_subscription(DiagnosticArray, f'{robot_ns}/diagnostics', self.on_diag, 10,
-                                 callback_group=cb)
+        self.odom_node = side_node(self.context, 'dock_support_odom')
+        self.odom_sub = self.odom_node.create_subscription(Odometry, self.odom_topic,
+                                                           self.on_odom, 10)
+        self.odom_exec = SingleThreadedExecutor(context=self.context)
+        self.odom_exec.add_node(self.odom_node)
+        self.odom_lock = threading.Lock()
+        listen(DiagnosticArray, f'{robot_ns}/diagnostics', self.on_diag, 10)
         self.stop_cli = self.create_client(
             Trigger, p('sit_service', f'{robot_ns}/emergency_stop').value, callback_group=cb)
         self.remote_cli = self.create_client(Trigger, f'{robot_ns}/remote_control_right',
@@ -196,8 +234,14 @@ class DockSupportNode(Node):
         self.home_perception_range = float(p('home_perception_range', 3.0).value)
         # 09:48:19 planner 'ARRIVED', follower INACTIVE (no GOAL_REACHED seen): arrived if close
         self.home_arrive = float(p('home_arrive_radius', 0.6).value)
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # /tf read only by map_pose (go home); 1000 deep (tf2_ros: 100) keeps the seconds
+        # since the last read at ~200 Hz, the map->odom samples (20 Hz) among them
+        self.tf_buffer, self.tf_lock = Buffer(), threading.Lock()
+        self.tf_node = side_node(self.context, 'dock_support_tf')
+        self.tf_subs = (
+            self.tf_node.create_subscription(TFMessage, '/tf', lambda _: None, TF_QOS),
+            self.tf_node.create_subscription(TFMessage, '/tf_static', lambda _: None,
+                                             TF_STATIC_QOS))
         self.home_pub = self.create_publisher(String, f'{robot_ns}/home_state', LATCHED)
         self.goto_cli = self.create_client(GoTo, '/planner/go_to', callback_group=cb)
         self.path_cli = self.create_client(SetPath, '/navigation/set_path', callback_group=cb)
@@ -206,8 +250,7 @@ class DockSupportNode(Node):
         self.plan_cancel_cli = self.create_client(Trigger, '/planner/cancel', callback_group=cb)
         self.dock_cli = self.create_client(Trigger, '/docking/dock', callback_group=cb)
         self.dock_cancel_cli = self.create_client(Trigger, '/docking/cancel', callback_group=cb)
-        self.create_subscription(NavigationStatus, '/navigation/status', self.on_nav, 10,
-                                 callback_group=cb)
+        listen(NavigationStatus, '/navigation/status', self.on_nav, 10)
         self.create_service(Trigger, f'{robot_ns}/go_home', self.srv_go_home, callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/go_home_cancel', self.srv_go_home_cancel,
                             callback_group=cb)
@@ -219,13 +262,15 @@ class DockSupportNode(Node):
         self.sites_dir = p('sites_dir', '~/.pashupati/sites').value
         self.site, self.seat_sent = '', -1e9
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
-        self.create_subscription(SiteStatus, '/site/status', self.on_site, LATCHED,
-                                 callback_group=cb)
-        self.create_subscription(LocalizationStatus, '/localization/status', self.on_localization,
-                                 LATCHED, callback_group=cb)
+        listen(SiteStatus, '/site/status', self.on_site, LATCHED)
+        listen(LocalizationStatus, '/localization/status', self.on_localization, LATCHED)
         self.create_service(Trigger, f'{robot_ns}/localize_dock', self.srv_localize_dock,
                             callback_group=cb)
-        self.create_timer(1.0 / rate, self.tick, callback_group=cb)
+        self.tick_period, self.stopping = 1.0 / rate, threading.Event()
+        self.inputs_thread = threading.Thread(target=self.spin_inputs, daemon=True)
+        self.tick_thread = threading.Thread(target=self.tick_loop, daemon=True)
+        self.inputs_thread.start()
+        self.tick_thread.start()
         self.get_logger().info(
             f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
             f'hooks {robot_ns}/dock_power/on|off, bridge {self.bridge.addr}')
@@ -250,6 +295,32 @@ class DockSupportNode(Node):
         return Time(nanoseconds=int(stamp_ns)).to_msg() if -0.5 < age < 2.0 else now.to_msg()
 
     # ---------------------------------------------------------------- inputs
+    def fail(self, what):
+        """A callback raised: end the node (respawned), as the executor did."""
+        if self.context.ok():
+            self.get_logger().error(f'{what} failed:\n{traceback.format_exc()}')
+            self.context.try_shutdown()
+
+    def spin_inputs(self):
+        """Run the status callbacks."""
+        try:
+            self.inputs_exec.spin()      # no timeout: spin_once(t) makes a timer per message
+        except ExternalShutdownException:
+            pass
+        except Exception:                                  # noqa: BLE001 (any callback error)
+            self.fail('status input')
+
+    def tick_loop(self):
+        """tick() at poll_rate on a thread of its own (a timer woke the MultiThreadedExecutor)."""
+        due = time.monotonic()
+        while not self.stopping.is_set() and self.context.ok():
+            try:
+                self.tick()
+            except Exception:                              # noqa: BLE001 (as a timer callback)
+                return self.fail('tick')
+            due = max(due + self.tick_period, time.monotonic())   # late: skip, as rcl timers
+            self.stopping.wait(due - time.monotonic())
+
     def on_docking(self, msg):
         with self.lock:
             prev, self.dock_state = self.dock_state, int(msg.state)
@@ -430,16 +501,25 @@ class DockSupportNode(Node):
         self.odom_seen, self.last_motion_t = False, still_start
         still_end = min(still_start + self.still_timeout, deadline - stop_room)
         still = False
-        self.sitting = True
+        spin = self.odom_lock.acquire(blocking=False)    # else another sit feeds on_odom
         try:
+            if spin:
+                for _ in take_all(self.odom_sub, raw=True):   # queued before this window
+                    pass
+            self.sitting = True
             while time.monotonic() < still_end:
                 if self.odom_seen and time.monotonic() - self.last_motion_t >= self.still_hold:
                     still = True
                     break
-                time.sleep(0.05)
+                if spin:   # on_odom as odom arrives, at most 0.05 s between checks
+                    self.odom_exec.spin_once(timeout_sec=0.05)
+                else:
+                    time.sleep(0.05)
             peaks = self.recent_peaks(self.still_hold)
         finally:
             self.sitting = False
+            if spin:
+                self.odom_lock.release()
         ok, why = self.trigger(self.stop_cli, max(0.5, deadline - time.monotonic()))
         if not ok and why.endswith(('tidak tersedia', 'tidak dijawab')):
             res.success, res.message = False, f'motor stop gagal: {why}'
@@ -547,10 +627,18 @@ class DockSupportNode(Node):
 
     def map_pose(self):
         """The robot's (x, y, yaw) in the map, or None."""
-        try:
-            t = self.tf_buffer.lookup_transform('map', 'base_link', Time()).transform
-        except Exception:                                  # noqa: BLE001 (tf2 raises several)
-            return None
+        with self.tf_lock:
+            dynamic, static = self.tf_subs
+            for msg in take_all(static):
+                for t in msg.transforms:
+                    self.tf_buffer.set_transform_static(t, 'default_authority')
+            for msg in take_all(dynamic):
+                for t in msg.transforms:
+                    self.tf_buffer.set_transform(t, 'default_authority')
+            try:
+                t = self.tf_buffer.lookup_transform('map', 'base_link', Time()).transform
+            except Exception:                              # noqa: BLE001 (tf2 raises several)
+                return None
         q = t.rotation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         return t.translation.x, t.translation.y, yaw
@@ -727,6 +815,16 @@ class DockSupportNode(Node):
         res.success, res.message = ok, 'dock OFF' if ok else f'dock gagal OFF: {why}'
         self.get_logger().info(f'dock_power/off: {res.message}')
         return res
+
+    def destroy_node(self):
+        self.stopping.set()
+        self.inputs_exec.shutdown(timeout_sec=1.0)         # ends spin_inputs
+        for thread in (self.inputs_thread, self.tick_thread):
+            thread.join(timeout=2.0)
+        self.odom_exec.shutdown(timeout_sec=0.0)
+        for side in (self.inputs, self.odom_node, self.tf_node):
+            side.destroy_node()
+        return super().destroy_node()
 
 
 def main():
