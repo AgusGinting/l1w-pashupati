@@ -1,0 +1,278 @@
+diff --git a/dharma_odometry/odometry_monitor_node.py b/dharma_odometry/odometry_monitor_node.py
+index 784ce17..de94954 100644
+--- a/dharma_odometry/odometry_monitor_node.py
++++ b/dharma_odometry/odometry_monitor_node.py
+@@ -19,6 +19,7 @@ from dharma_odometry.core.monitor import EventKind, OdometryMonitor, OdometrySta
+ from dharma_odometry.core.odom_cdr import twist_xy
+ from dharma_odometry.core.restart import PoseSample
+ from dharma_odometry.core.trip import TripMeter, TripTotals
++from dharma_odometry.utils.polled import Polled, PolledGroup, polled_qos
+ from dharma_utils.io import read_json, write_json_atomic
+ from dharma_utils.io.paths import expand
+ from dharma_utils.ros import EVENTS, SENSOR, DharmaNode, run
+@@ -46,14 +47,19 @@ class OdometryMonitorNode(DharmaNode):
+         self.status_pub = self.latched(OdometryStatus, 'odometry/status')
+         self.restart_pub = self.create_publisher(Empty, 'odometry/restarted', EVENTS)
+         self.create_subscription(Odometry, c.odom_topic, self.on_odometry, 20)
++        # IMU (~200 Hz) and leg odometry (~50 Hz) are taken by drain() at every pose and status,
++        # raw: only the rates and the twist x, y are read (no message object each)
++        polled = PolledGroup()
++        self.leg_in = self.imu_in = None
+         if c.leg_odom_topic:
+-            # raw: ~50 Hz, only twist.linear x, y are read (no Odometry object per message)
+-            self.create_subscription(
+-                Odometry, c.leg_odom_topic, self.on_leg_odometry, 20, raw=True
+-            )
++            self.leg_in = Polled(self.create_subscription(
++                Odometry, c.leg_odom_topic, lambda _d: None, 20, raw=True, callback_group=polled
++            ))  # fmt: skip
+         if c.imu_topic:
+-            # raw: ~200 Hz, only the rates are read (no Imu object per message)
+-            self.create_subscription(Imu, c.imu_topic, self.on_imu, SENSOR, raw=True)
++            self.imu_in = Polled(self.create_subscription(
++                Imu, c.imu_topic, lambda _d: None, polled_qos(SENSOR), raw=True,
++                callback_group=polled,
++            ))  # fmt: skip
+         self.every(c.status_period_sec, self.publish_status, steady=True)
+         self.publish_status()
+ 
+@@ -82,9 +88,18 @@ class OdometryMonitorNode(DharmaNode):
+         if self.trip is not None:
+             self.trip.configure(self.config.value.trip)
+ 
+-    def on_imu(self, data: bytes):
++    def drain(self):
++        """Take the IMU and leg odometry received since the last drain, in arrival order."""
++        if self.imu_in is not None:
++            for data, at in self.imu_in.take_all():
++                self.on_imu(data, at)
++        if self.leg_in is not None:
++            for data, at in self.leg_in.take_all():
++                self.on_leg_odometry(data, at)
++
++    def on_imu(self, data: bytes, now: float | None = None):
+         """Feed the stillness window from a serialized Imu (IMU axes = odometry body axes)."""
+-        now = time.monotonic()
++        now = time.monotonic() if now is None else now
+         rates = imu_rates(data)
+         if rates is None:  # not plain XCDR1: the general (slow) way
+             msg = deserialize_message(data, Imu)
+@@ -92,9 +107,9 @@ class OdometryMonitorNode(DharmaNode):
+             rates = (w.x, w.y, w.z), (a.x, a.y, a.z)
+         self.monitor.on_imu(now, *rates)
+ 
+-    def on_leg_odometry(self, data: bytes):
++    def on_leg_odometry(self, data: bytes, now: float | None = None):
+         """Feed the robot's own planar speed from a serialized Odometry (twist, base frame)."""
+-        now = time.monotonic()
++        now = time.monotonic() if now is None else now
+         xy = twist_xy(data)
+         if xy is None:  # not plain XCDR1: the general (slow) way
+             v = deserialize_message(data, Odometry).twist.twist.linear
+@@ -103,6 +118,7 @@ class OdometryMonitorNode(DharmaNode):
+ 
+     def on_odometry(self, msg: Odometry):
+         """Check every estimator pose for jumps and restarts."""
++        self.drain()  # the IMU window and the leg speed up to this pose
+         p, q = msg.pose.pose.position, msg.pose.pose.orientation
+         pose = PoseSample(
+             to_sec(msg.header.stamp), np.array([p.x, p.y, p.z]), (q.x, q.y, q.z, q.w)
+@@ -128,6 +144,7 @@ class OdometryMonitorNode(DharmaNode):
+ 
+     def publish_status(self):
+         """Publish the current state (latched) and log transitions."""
++        self.drain()
+         status = self.monitor.status(time.monotonic())
+         msg = OdometryStatus(
+             state=status.state.value,
+diff --git a/dharma_odometry/utils/__init__.py b/dharma_odometry/utils/__init__.py
+new file mode 100644
+index 0000000..da18b6f
+--- /dev/null
++++ b/dharma_odometry/utils/__init__.py
+@@ -0,0 +1 @@
++"""ROS-side helpers of dharma_odometry: polled subscriptions."""
+diff --git a/dharma_odometry/utils/polled.py b/dharma_odometry/utils/polled.py
+new file mode 100644
+index 0000000..6c2b740
+--- /dev/null
++++ b/dharma_odometry/utils/polled.py
+@@ -0,0 +1,62 @@
++"""Subscriptions the executor never wakes up for: their queued messages are taken in batches."""
++
++from __future__ import annotations
++
++import time
++
++from rclpy.callback_groups import CallbackGroup
++from rclpy.qos import HistoryPolicy, QoSProfile
++
++from dharma_utils.ros import SENSOR
++
++# Each message woke the executor, which rebuilt its wait set in Python twice per message: most of
++# a monitor's CPU at ~250 messages/s. Polled, the history must hold the messages between polls.
++POLL_DEPTH = 100
++
++
++def polled_qos(base: QoSProfile = SENSOR, depth: int = POLL_DEPTH) -> QoSProfile:
++    """Return base (reliability, durability) with a history deep enough between two polls."""
++    return QoSProfile(depth=depth, history=HistoryPolicy.KEEP_LAST,
++                      reliability=base.reliability, durability=base.durability)  # fmt: skip
++
++
++class PolledGroup(CallbackGroup):
++    """A callback group the executor never waits on nor runs: its entities are only polled."""
++
++    def can_execute(self, entity) -> bool:
++        """Never: the executor leaves the entity out of its wait set."""
++        return False
++
++    def beginning_execution(self, entity) -> bool:
++        """Never."""
++        return False
++
++    def ending_execution(self, entity):
++        """Nothing to release."""
++
++
++class Polled:
++    """A subscription of a PolledGroup and the arrival time of its last message taken."""
++
++    def __init__(self, subscription):
++        self.subscription = subscription
++        self.last = -float('inf')
++
++    def take_all(self) -> list[tuple[object, float]]:
++        """Take every queued message with its arrival time (time.monotonic, never decreasing)."""
++        sub, taken = self.subscription, []
++        with sub.handle:
++            while True:
++                result = sub.handle.take_message(sub.msg_type, sub.raw)
++                if result is None:
++                    break
++                msg, info = result if isinstance(result, tuple) else (result, {})  # Foxy: none
++                taken.append((msg, int(info.get('received_timestamp', 0) or 0)))
++        now_ns, mono = time.time_ns(), time.monotonic()
++        out = []
++        for msg, received_ns in taken:
++            # the middleware's reception time (system clock) on the monotonic clock, not ahead
++            t = mono - max(0, now_ns - received_ns) * 1e-9 if received_ns > 0 else mono
++            self.last = max(self.last, t)
++            out.append((msg, self.last))
++        return out
+diff --git a/test/ros/test_imu_raw.py b/test/ros/test_imu_raw.py
+index c7b6cef..d87fcab 100644
+--- a/test/ros/test_imu_raw.py
++++ b/test/ros/test_imu_raw.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import time
+ 
++from nav_msgs.msg import Odometry
+ import rclpy
+ from rclpy.executors import SingleThreadedExecutor
+ from rclpy.parameter import Parameter
+@@ -89,6 +90,48 @@ def test_node_feeds_the_window_through_the_raw_subscription():
+         compat.try_shutdown()
+ 
+ 
++def test_every_imu_sample_is_in_the_window_at_the_next_pose():
++    """Polled IMU: never a wakeup of its own, the whole burst taken in order before the pose."""
++    compat.init()
++    overrides = [Parameter('imu_topic', value='/raw_test/imu3'), Parameter('trip.file', value=''),
++                 Parameter('odom_topic', value='/raw_test/odom3')]  # fmt: skip
++    node = OdometryMonitorNode(parameter_overrides=overrides)
++    helper = rclpy.create_node('raw_test_helper3')
++    pub = helper.create_publisher(Imu, '/raw_test/imu3', SENSOR)
++    odom = helper.create_publisher(Odometry, '/raw_test/odom3', 20)
++    executor = SingleThreadedExecutor()
++    executor.add_node(node)
++    executor.add_node(helper)
++    try:
++        assert not executor.can_execute(node.imu_in.subscription)  # never in the wait set
++        end = time.monotonic() + 5.0
++        while not (pub.get_subscription_count() and odom.get_subscription_count()):
++            assert time.monotonic() < end
++            executor.spin_once(timeout_sec=0.05)
++        node.drain()
++        node.monitor.imu.clear()
++        rng = default_rng(4)
++        sent = [random_imu(rng, k) for k in range(60)]  # 60 > SENSOR's depth of 5
++        for msg in sent:
++            pub.publish(msg)
++        time.sleep(0.1)
++        pose = Odometry()
++        pose.pose.pose.orientation.w = 1.0
++        odom.publish(pose)
++        end = time.monotonic() + 2.0
++        while node.monitor.last is None and time.monotonic() < end:
++            executor.spin_once(timeout_sec=0.01)
++        samples = list(node.monitor.imu.samples)
++        assert [(s[1], s[2]) for s in samples] == [fields(m) for m in sent]
++        times = [s[0] for s in samples]
++        assert times == sorted(times) and times[-1] <= time.monotonic()
++    finally:
++        executor.shutdown()
++        helper.destroy_node()
++        node.destroy_node()
++        compat.try_shutdown()
++
++
+ def test_bytes_the_decoder_declines_are_deserialized(monkeypatch):
+     compat.init()
+     node = make_node('/raw_test/imu2')
+diff --git a/test/ros/test_polled.py b/test/ros/test_polled.py
+new file mode 100644
+index 0000000..21019d3
+--- /dev/null
++++ b/test/ros/test_polled.py
+@@ -0,0 +1,49 @@
++"""Polled inputs: arrival times from the middleware, never decreasing (StillWindow clears then)."""
++
++from __future__ import annotations
++
++import time
++from types import SimpleNamespace
++
++from sensor_msgs.msg import Imu
++
++from dharma_odometry.utils.polled import Polled, PolledGroup
++
++
++class FakeHandle:
++    """take_message() of queued (message, received_timestamp ns) pairs."""
++
++    def __init__(self, queue):
++        self.queue = list(queue)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        return False
++
++    def take_message(self, _msg_type, _raw):
++        if not self.queue:
++            return None
++        msg, received = self.queue.pop(0)
++        return msg, {'received_timestamp': received}
++
++
++def test_arrival_times_never_decrease_nor_lie_ahead():
++    """Clock steps, missing reception times or stamps in the future: never back, never ahead."""
++    now_ns = time.time_ns()
++    sub = SimpleNamespace(msg_type=Imu, raw=True)
++    polled = Polled(sub)
++    sub.handle = FakeHandle([('a', now_ns - 50_000_000), ('b', now_ns - 80_000_000)])
++    (a, ta), (b, tb) = polled.take_all()
++    assert (a, b) == ('a', 'b') and ta == tb
++    assert abs(time.monotonic() - 0.05 - ta) < 0.02
++    sub.handle = FakeHandle([('c', 0), ('d', now_ns + 10**9), ('e', now_ns - 10**10)])
++    times = [t for _, t in polled.take_all()]
++    assert times == sorted(times) and times[0] >= tb and times[-1] <= time.monotonic()
++
++
++def test_the_group_never_runs_anything():
++    group = PolledGroup()
++    entity = object()
++    assert not group.can_execute(entity) and not group.beginning_execution(entity)

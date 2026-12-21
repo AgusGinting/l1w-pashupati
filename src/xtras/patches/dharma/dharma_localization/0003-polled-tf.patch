@@ -1,0 +1,168 @@
+diff --git a/dharma_localization/localization_node.py b/dharma_localization/localization_node.py
+index 1f5bf18..d91469e 100644
+--- a/dharma_localization/localization_node.py
++++ b/dharma_localization/localization_node.py
+@@ -28,6 +28,7 @@ from dharma_localization.utils.conversions import (
+     status_msg,
+ )
+ from dharma_localization.utils.markers import tag_markers
++from dharma_localization.utils.polled_tf import PolledTfCache
+ from dharma_localization.utils.retiring_group import RetiringGroup, no_event_callbacks
+ from dharma_localization.utils.scan_input import ScanInput
+ from dharma_localization.utils.tag_input import TagInput
+@@ -43,6 +44,7 @@ class LocalizationNode(DharmaNode):
+ 
+     def __init__(self, **kwargs):
+         super().__init__('localization_node', **kwargs)
++        self._tf_cache = PolledTfCache(self)  # self.tf: /tf taken before each lookup, no listener
+         self.config = self.declare_config(LocalizationConfig)
+         self.robot = self.declare_robot()
+         cfg, frames = self.config.value, self.robot.frames
+diff --git a/dharma_localization/utils/polled_tf.py b/dharma_localization/utils/polled_tf.py
+new file mode 100644
+index 0000000..fe50da0
+--- /dev/null
++++ b/dharma_localization/utils/polled_tf.py
+@@ -0,0 +1,81 @@
++"""TF without a wakeup per /tf message: the transforms are taken in a batch before each lookup."""
++
++from __future__ import annotations
++
++import threading
++
++from rclpy.callback_groups import CallbackGroup
++from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
++from tf2_msgs.msg import TFMessage
++
++from dharma_utils.ros import TfCache, compat
++
++# A listener woke the executor for every /tf message (its own map->odom too), and the executor
++# rebuilt its wait set in Python each time. Polled, the history must hold /tf between lookups.
++POLL_DEPTH = 100
++
++
++class PolledGroup(CallbackGroup):
++    """A callback group the executor never waits on nor runs: its entities are only polled."""
++
++    def can_execute(self, entity) -> bool:
++        """Never: the executor leaves the entity out of its wait set."""
++        return False
++
++    def beginning_execution(self, entity) -> bool:
++        """Never."""
++        return False
++
++    def ending_execution(self, entity):
++        """Nothing to release."""
++
++
++def take_all(subscription) -> list:
++    """Take every queued message of subscription, in arrival order."""
++    taken = []
++    with subscription.handle:
++        while True:
++            result = subscription.handle.take_message(subscription.msg_type, subscription.raw)
++            if result is None:
++                return taken
++            taken.append(result[0] if isinstance(result, tuple) else result)  # Foxy: no info
++
++
++class PolledTfCache(TfCache):
++    """TfCache fed from /tf and /tf_static (as its listener) right before every buffer use."""
++
++    def __init__(self, node, cache_sec: float = 10.0):
++        self.node = node
++        self._buffer = compat.tf_buffer(cache_sec)
++        self._static = {}
++        self.error = ''
++        self.lock = threading.Lock()
++        group = PolledGroup()
++        self.inputs = []
++        for topic, durability, static in (
++            ('/tf', DurabilityPolicy.VOLATILE, False),
++            ('/tf_static', DurabilityPolicy.TRANSIENT_LOCAL, True),
++        ):
++            # the QoS of TfCache's listener
++            qos = QoSProfile(
++                depth=POLL_DEPTH, history=HistoryPolicy.KEEP_LAST, durability=durability
++            )
++            sub = node.create_subscription(
++                TFMessage, topic, lambda _m: None, qos, callback_group=group
++            )
++            self.inputs.append((sub, static))
++
++    @property
++    def buffer(self):
++        """The tf2 buffer, with every transform received until now."""
++        self.drain()
++        return self._buffer
++
++    def drain(self):
++        """Add the transforms received since the last drain to the buffer."""
++        with self.lock:
++            for sub, static in self.inputs:
++                add = self._buffer.set_transform_static if static else self._buffer.set_transform
++                for msg in take_all(sub):
++                    for transform in msg.transforms:
++                        add(transform, 'default_authority')
+diff --git a/test/ros/test_polled_tf.py b/test/ros/test_polled_tf.py
+new file mode 100644
+index 0000000..3c59da1
+--- /dev/null
++++ b/test/ros/test_polled_tf.py
+@@ -0,0 +1,55 @@
++"""PolledTfCache: no executor wakeup per /tf message, yet every lookup sees what was received."""
++
++from __future__ import annotations
++
++import time
++
++import pytest
++
++rclpy = pytest.importorskip('rclpy')
++
++from rclpy.executors import SingleThreadedExecutor  # noqa: E402
++from rclpy.node import Node  # noqa: E402
++import tf2_ros  # noqa: E402
++
++from dharma_localization.utils.polled_tf import PolledTfCache  # noqa: E402
++from dharma_utils.math import make_transform  # noqa: E402
++from dharma_utils.ros import TfCache, compat  # noqa: E402
++from dharma_utils.ros.convert import transform_stamped  # noqa: E402
++from dharma_utils.testing import wait_for  # noqa: E402
++
++
++def test_lookups_see_every_transform_without_a_wakeup():
++    compat.init()
++    node, peer = Node('polled_tf_node'), Node('polled_tf_peer')
++    cache = PolledTfCache(node)
++    reference = TfCache(peer)  # the listener it replaces
++    executor = SingleThreadedExecutor()
++    executor.add_node(node)
++    executor.add_node(peer)
++    try:
++        assert all(not executor.can_execute(sub) for sub, _ in cache.inputs)
++        static = tf2_ros.StaticTransformBroadcaster(peer)
++        dynamic = tf2_ros.TransformBroadcaster(peer)
++        stamp = peer.get_clock().now().to_msg()
++        static.sendTransform(transform_stamped(make_transform((0.1, 0, 0)), 'pt_a', 'pt_b', stamp))
++        for k in range(30):  # all queued until the next lookup
++            stamp = peer.get_clock().now().to_msg()
++            m = make_transform((0.01 * k, 0.0, 0.0))
++            dynamic.sendTransform(transform_stamped(m, 'pt_b', 'pt_c', stamp))
++            executor.spin_once(timeout_sec=0.005)
++        assert wait_for(lambda: reference.lookup('pt_a', 'pt_c') is not None, 3.0)
++        end = time.monotonic() + 0.5
++        while time.monotonic() < end:
++            executor.spin_once(timeout_sec=0.02)
++        got, want = cache.lookup('pt_a', 'pt_c'), reference.lookup('pt_a', 'pt_c')
++        assert got is not None and abs(got.matrix[0, 3] - 0.39) < 1e-9
++        assert (got.matrix == want.matrix).all() and got.stamp == want.stamp
++        assert cache.static('pt_a', 'pt_b')[0, 3] == pytest.approx(0.1)
++        assert cache.lookup('pt_a', 'pt_unknown') is None and 'pt_unknown' in cache.error
++        assert set(cache.edge_ages()) == set(reference.edge_ages()) >= {'pt_c'}
++    finally:
++        executor.shutdown()
++        node.destroy_node()
++        peer.destroy_node()
++        compat.try_shutdown()

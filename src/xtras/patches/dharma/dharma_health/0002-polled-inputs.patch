@@ -1,0 +1,404 @@
+diff --git a/dharma_health/health_monitor_node.py b/dharma_health/health_monitor_node.py
+index b681756..c832246 100644
+--- a/dharma_health/health_monitor_node.py
++++ b/dharma_health/health_monitor_node.py
+@@ -25,6 +25,7 @@ from dharma_health.utils.convert import (
+     localization_input,
+     odometry_input,
+ )
++from dharma_health.utils.polled import Polled, PolledGroup, PolledTf, polled_qos
+ from dharma_interfaces.msg import (
+     ControlStatus,
+     HealthStatus,
+@@ -34,6 +35,8 @@ from dharma_interfaces.msg import (
+ )
+ from dharma_utils.ros import LATCHED, SENSOR, DharmaNode, compat, run
+ 
++POLL_SEC = 0.2  # inputs are taken in batches this often (and before every report)
++
+ 
+ class HealthMonitorNode(DharmaNode):
+     """health/status (HealthStatus, latched) and diagnostics from topics, states, TF, computer."""
+@@ -57,13 +60,17 @@ class HealthMonitorNode(DharmaNode):
+         self.clock_check = ClockCheck(c.clock) if c.clock.enabled else None
+         self.extra_checks: list[Check] = [registry.create(name) for name in c.extra_checks]
+         self.config.on_change(self.reconfigure)
+-        self.raw_subscriptions: dict[str, object] = {}
++        self.polled = PolledGroup()  # every input: taken by drain(), never a wakeup per message
++        self.raw_subscriptions: dict[str, tuple[Polled, bool]] = {}  # topic -> (input, header)
++        self.state_inputs: list[tuple[Polled, object]] = []  # (input, handler)
++        self.tf_feed = PolledTf(self) if c.tf.enabled else None
+         self.last_report: Report | None = None
+ 
+         self.status_pub = self.latched(HealthStatus, 'health/status')
+         self.diagnostics_pub = self.create_publisher(DiagnosticArray, 'diagnostics', 10)
+         self._subscribe_states()
+         self.every(c.sensors.discover_period_sec, self.discover, steady=True)
++        self.every(POLL_SEC, self.drain, steady=True)
+         self.every(c.period_sec, self.publish_report, steady=True)
+         self.discover()
+         self.log.info(
+@@ -84,7 +91,6 @@ class HealthMonitorNode(DharmaNode):
+ 
+     def _subscribe_states(self):
+         c = self.config.state
+-        mono = time.monotonic
+         handlers = (
+             (OdometryStatus, c.odometry_topic, self.state_check.on_odometry, odometry_input),
+             (
+@@ -97,16 +103,29 @@ class HealthMonitorNode(DharmaNode):
+         )
+         for msg_type, topic, handler, convert in handlers:
+             if topic:
+-                self.create_subscription(
+-                    msg_type, topic, lambda m, h=handler, f=convert: h(mono(), f(m)), LATCHED
+-                )
++                self._poll(msg_type, topic, lambda t, m, h=handler, f=convert: h(t, f(m)), LATCHED)
+         if self.scan_check is not None:
+-            self.create_subscription(
+-                SectorScan,
+-                c.safety_scan_topic,
+-                lambda m: self.scan_check.on_scan(mono(), m.ranges),
+-                SENSOR,
+-            )
++            on_scan = self.scan_check.on_scan
++            self._poll(SectorScan, c.safety_scan_topic, lambda t, m: on_scan(t, m.ranges), SENSOR)
++
++    def _poll(self, msg_type, topic: str, handler, qos):
++        """Subscribe to a status topic: only its newest message counts, at its arrival time."""
++        sub = self.create_subscription(
++            msg_type, topic, lambda _m: None, qos, callback_group=self.polled
++        )
++        self.state_inputs.append((Polled(sub), handler))
++
++    def drain(self):
++        """Take the messages received since the last drain (timer, and before every report)."""
++        for polled, handler in self.state_inputs:
++            taken = polled.take_all()
++            if taken:
++                msg, at = taken[-1]
++                handler(at, msg)
++        for topic, (polled, header) in self.raw_subscriptions.items():
++            self._on_raw(topic, polled.take_all(), header)
++        if self.tf_feed is not None:
++            self.tf_feed.drain()
+ 
+     def reconfigure(self, _old: HealthConfig, new: HealthConfig):
+         """Apply live parameter changes to the checks."""
+@@ -137,37 +156,46 @@ class HealthMonitorNode(DharmaNode):
+                 self.log.warning('cannot subscribe', topic=topic, type=type_name, once=True)
+                 continue
+             header = starts_with_header(msg_type.get_fields_and_field_types())
+-            self.raw_subscriptions[topic] = self.create_subscription(
++            sub = self.create_subscription(
+                 msg_type,
+                 topic,
+-                lambda data, t=topic, h=header: self._on_raw(t, data, h),
+-                SENSOR,
++                lambda _data: None,
++                polled_qos(SENSOR),
++                callback_group=self.polled,
+                 raw=True,
+             )
++            self.raw_subscriptions[topic] = (Polled(sub), header)
+             self.sensor_check.subscribed(topic)
+ 
+-    def _on_raw(self, topic: str, data: bytes, header: bool):
+-        age = None
++    def _on_raw(self, topic: str, taken: list, header: bool):
++        """Count serialized messages at their arrival times; the newest stamp gives the age."""
++        ages = [None] * len(taken)
+         if header:
+-            stamp = cdr_stamp(data)
+-            if stamp is not None:
+-                age = self.clock_now() - stamp
+-        self.sensor_check.on_message(topic, time.monotonic(), age)
++            for i in reversed(range(len(taken))):
++                stamp = cdr_stamp(taken[i][0])
++                if stamp is not None:
++                    # clock - stamp at the arrival, as a callback computed it then
++                    late = time.monotonic() - taken[i][1]
++                    ages[i] = self.clock_now() - late - stamp
++                    break
++        for (_data, at), age in zip(taken, ages):
++            self.sensor_check.on_message(topic, at, age)
+ 
+     def clock_now(self) -> float:
+         """Return the node clock (ROS time, simulated or not) in seconds."""
+         return self.get_clock().now().nanoseconds * 1e-9
+ 
+     def _observe(self):
+-        """Feed the inputs that are polled rather than subscribed."""
++        """Take the queued inputs and feed the ones that are polled rather than subscribed."""
++        self.drain()
+         if self.config.nodes.expected:
+             self.node_check.update(self.get_node_names_and_namespaces())
+         if self.tf_check is not None:
+             self.tf_check.chain = self._chain()
+-            chain_ok = self.tf.lookup(*self.tf_check.chain) is not None
++            chain_ok = self.tf_feed.can_lookup(*self.tf_check.chain)
+             t = self.clock_now()
+             # TfCache.edge_ages() with libyaml: the pure-Python parse was ~10% of this node's CPU
+-            frames = load_frames(self.tf.buffer.all_frames_as_yaml())
++            frames = load_frames(self.tf_feed.buffer.all_frames_as_yaml())
+             self.tf_check.observe(t, edge_ages(frames, self.clock_now()), chain_ok)
+ 
+     def _checks(self) -> list[Check]:
+diff --git a/dharma_health/utils/polled.py b/dharma_health/utils/polled.py
+new file mode 100644
+index 0000000..73294cf
+--- /dev/null
++++ b/dharma_health/utils/polled.py
+@@ -0,0 +1,106 @@
++"""Subscriptions the executor never wakes up for: their queued messages are taken in batches."""
++
++from __future__ import annotations
++
++import threading
++import time
++
++from rclpy.callback_groups import CallbackGroup
++from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
++from rclpy.time import Time
++from tf2_msgs.msg import TFMessage
++from tf2_ros import TransformException
++
++from dharma_utils.ros import SENSOR, compat
++
++# Each message woke the executor, which rebuilt its wait set in Python twice per message: most of
++# a monitor's CPU at ~150 messages/s. Polled, the history must hold the messages between polls.
++POLL_DEPTH = 100
++
++
++def polled_qos(base: QoSProfile = SENSOR, depth: int = POLL_DEPTH) -> QoSProfile:
++    """Return base (reliability, durability) with a history deep enough between two polls."""
++    return QoSProfile(depth=depth, history=HistoryPolicy.KEEP_LAST,
++                      reliability=base.reliability, durability=base.durability)  # fmt: skip
++
++
++class PolledGroup(CallbackGroup):
++    """A callback group the executor never waits on nor runs: its entities are only polled."""
++
++    def can_execute(self, entity) -> bool:
++        """Never: the executor leaves the entity out of its wait set."""
++        return False
++
++    def beginning_execution(self, entity) -> bool:
++        """Never."""
++        return False
++
++    def ending_execution(self, entity):
++        """Nothing to release."""
++
++
++class Polled:
++    """A subscription of a PolledGroup and the arrival time of its last message taken."""
++
++    def __init__(self, subscription):
++        self.subscription = subscription
++        self.last = -float('inf')
++
++    def take_all(self) -> list[tuple[object, float]]:
++        """Take every queued message with its arrival time (time.monotonic, never decreasing)."""
++        sub, taken = self.subscription, []
++        with sub.handle:
++            while True:
++                result = sub.handle.take_message(sub.msg_type, sub.raw)
++                if result is None:
++                    break
++                msg, info = result if isinstance(result, tuple) else (result, {})  # Foxy: none
++                taken.append((msg, int(info.get('received_timestamp', 0) or 0)))
++        now_ns, mono = time.time_ns(), time.monotonic()
++        out = []
++        for msg, received_ns in taken:
++            # the middleware's reception time (system clock) on the monotonic clock, not ahead
++            t = mono - max(0, now_ns - received_ns) * 1e-9 if received_ns > 0 else mono
++            self.last = max(self.last, t)
++            out.append((msg, self.last))
++        return out
++
++
++class PolledTf:
++    """A tf2 buffer fed from /tf and /tf_static (as TfCache's listener) when drained."""
++
++    def __init__(self, node, cache_sec: float = 10.0):
++        self.buffer = compat.tf_buffer(cache_sec)
++        self.lock = threading.Lock()
++        group = PolledGroup()
++        self.inputs: list[Polled] = []
++        for topic, durability in (
++            ('/tf', DurabilityPolicy.VOLATILE),
++            ('/tf_static', DurabilityPolicy.TRANSIENT_LOCAL),
++        ):
++            # the QoS of TfCache's listener
++            qos = QoSProfile(
++                depth=POLL_DEPTH, history=HistoryPolicy.KEEP_LAST, durability=durability
++            )
++            sub = node.create_subscription(
++                TFMessage, topic, lambda _m: None, qos, callback_group=group
++            )
++            self.inputs.append(Polled(sub))
++
++    def drain(self):
++        """Add every transform received since the last drain to the buffer."""
++        with self.lock:
++            for polled, static in zip(self.inputs, (False, True)):
++                add = self.buffer.set_transform_static if static else self.buffer.set_transform
++                for msg, _ in polled.take_all():
++                    for transform in msg.transforms:
++                        add(transform, 'default_authority')
++
++    def can_lookup(self, target: str, source: str) -> bool:
++        """Return True when the latest target <- source resolves (TfCache.lookup not None)."""
++        self.drain()
++        try:
++            self.buffer.lookup_transform(target, source, Time())
++        except TransformException:
++            return False
++        return True
+diff --git a/test/ros/test_health_node.py b/test/ros/test_health_node.py
+index b3b78a3..114ece0 100644
+--- a/test/ros/test_health_node.py
++++ b/test/ros/test_health_node.py
+@@ -196,13 +196,48 @@ def test_tf_edge_with_a_steady_offset_is_a_clock_problem():
+         observe = rig.node.tf_check.observe
+         rig.node.tf_check.observe = lambda t, edges, ok: (seen.append(edges), observe(t, edges, ok))
+         rig.node.evaluate()
+-        reference = rig.node.tf.edge_ages()  # dharma_utils, pure-Python YAML, a moment later
++        # dharma_utils' pure-Python YAML on the node's buffer, a moment later
++        node = rig.node
++        reference = TfCache.edge_ages(SimpleNamespace(buffer=node.tf_feed.buffer, node=node))
+         assert {c: p for c, (p, _) in seen[0].items()} == {c: p for c, (p, _) in reference.items()}
+         assert all(abs(seen[0][c][1] - a) < 0.05 for c, (_, a) in reference.items())
+     finally:
+         stop_rig(rig)
+ 
+ 
++def test_polled_inputs_count_every_message_and_resolve_the_chain():
++    """Inputs are taken in batches: every message counted at its arrival, TF as a listener."""
++    rig = start_rig('health_polled', tf=True)
++    try:
++        rig.spin(0.5)  # discovered: the cloud topic is published from now on
++        cloud = f'{rig.ns}/cloud'
++        rig.cloud.publish(PointCloud2())
++        rig.spin(0.5)
++        assert rig.node.raw_subscriptions, 'cloud not subscribed'
++        meter = rig.node.sensor_check.topics[cloud].meter
++        sent, first = 0, time.monotonic()
++        for _ in range(60):  # 60 messages at ~100 Hz, more than one poll period
++            rig.cloud.publish(PointCloud2())
++            sent += 1
++            rig.spin(0.01)
++        rig.node.evaluate()
++        arrivals = [t for t in meter.times if t >= first]
++        assert len(arrivals) == sent
++        assert arrivals == sorted(arrivals) and arrivals[-1] <= time.monotonic()
++        assert rig.node.tf_check.chain_ok is False
++        broadcaster = TransformBroadcaster(rig.helper)
++        t = TransformStamped()
++        t.header.stamp = to_stamp(rig.now())
++        t.header.frame_id, t.child_frame_id = 'odom', 'base_link'
++        t.transform.rotation.w = 1.0
++        broadcaster.sendTransform(t)
++        rig.spin(0.3)
++        rig.node.evaluate()
++        assert rig.node.tf_check.chain_ok is True
++    finally:
++        stop_rig(rig)
++
++
+ def test_parameters_are_validated_and_live():
+     compat.init()
+     node = HealthMonitorNode(namespace='/health_params', parameter_overrides=QUIET_SYSTEM)
+diff --git a/test/ros/test_polled.py b/test/ros/test_polled.py
+new file mode 100644
+index 0000000..3a43028
+--- /dev/null
++++ b/test/ros/test_polled.py
+@@ -0,0 +1,86 @@
++"""Polled subscriptions: never run by the executor, taken in order with their arrival times."""
++
++from __future__ import annotations
++
++import time
++from types import SimpleNamespace
++
++import rclpy
++from rclpy.executors import SingleThreadedExecutor
++from rclpy.serialization import deserialize_message
++from std_msgs.msg import Int32
++
++from dharma_health.utils.polled import Polled, PolledGroup, polled_qos
++from dharma_utils.ros import SENSOR, compat
++
++
++def test_taken_in_order_with_arrival_times_and_no_callback():
++    compat.init()
++    node = rclpy.create_node('polled_test')
++    executor = SingleThreadedExecutor()
++    executor.add_node(node)
++    try:
++        called = []
++        group = PolledGroup()
++        raw = Polled(node.create_subscription(Int32, 'polled_test/n', called.append,
++                     polled_qos(SENSOR), callback_group=group, raw=True))  # fmt: skip
++        typed = Polled(node.create_subscription(Int32, 'polled_test/n', called.append, SENSOR,
++                       callback_group=group))  # fmt: skip
++        assert not executor.can_execute(raw.subscription)
++        pub = node.create_publisher(Int32, 'polled_test/n', 10)
++        deadline = time.monotonic() + 5.0
++        while pub.get_subscription_count() < 2 and time.monotonic() < deadline:
++            time.sleep(0.05)
++        time.sleep(0.1)  # both readers matched (a fixed 0.3 s lost samples on a cold start)
++        before = time.monotonic()
++        for k in range(30):
++            pub.publish(Int32(data=k))
++            executor.spin_once(timeout_sec=0.002)
++        end = time.monotonic() + 0.3
++        while time.monotonic() < end:
++            executor.spin_once(timeout_sec=0.02)
++        assert called == []
++        taken = raw.take_all()
++        assert [deserialize_message(m, Int32).data for m, _ in taken] == list(range(30))
++        times = [t for _, t in taken]
++        assert times == sorted(times)
++        assert before - 0.05 <= times[0] and times[-1] <= time.monotonic()
++        assert [m.data for m, _ in typed.take_all()] == list(range(25, 30))  # SENSOR: depth 5
++        assert raw.take_all() == []
++    finally:
++        executor.shutdown()
++        node.destroy_node()
++        compat.try_shutdown()
++
++
++class FakeHandle:
++    """take_message() of queued (message, received_timestamp ns) pairs."""
++
++    def __init__(self, queue):
++        self.queue = list(queue)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        return False
++
++    def take_message(self, _msg_type, _raw):
++        if not self.queue:
++            return None
++        msg, received = self.queue.pop(0)
++        return msg, {'received_timestamp': received}
++
++
++def test_arrival_times_never_decrease_nor_lie_ahead():
++    """Clock steps, missing reception times or stamps in the future: never back, never ahead."""
++    now_ns = time.time_ns()
++    sub = SimpleNamespace(msg_type=Int32, raw=True)
++    polled = Polled(sub)
++    sub.handle = FakeHandle([('a', now_ns - 50_000_000), ('b', now_ns - 80_000_000)])
++    (a, ta), (b, tb) = polled.take_all()
++    assert (a, b) == ('a', 'b') and ta == tb
++    assert abs(time.monotonic() - 0.05 - ta) < 0.02
++    sub.handle = FakeHandle([('c', 0), ('d', now_ns + 10**9), ('e', now_ns - 10**10)])
++    times = [t for _, t in polled.take_all()]
++    assert times == sorted(times) and times[0] >= tb and times[-1] <= time.monotonic()

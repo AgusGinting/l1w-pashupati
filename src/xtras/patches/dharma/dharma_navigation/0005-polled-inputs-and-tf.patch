@@ -1,0 +1,772 @@
+diff --git a/dharma_control/dharma_control/control_mux_node.py b/dharma_control/dharma_control/control_mux_node.py
+index c7ec652..e4e5cde 100644
+--- a/dharma_control/dharma_control/control_mux_node.py
++++ b/dharma_control/dharma_control/control_mux_node.py
+@@ -16,6 +16,7 @@ from dharma_control.core.config import FieldConfig, MuxConfig
+ from dharma_control.core.field import FieldState
+ from dharma_control.core.gate import Gate
+ from dharma_control.utils.convert import status_msg, to_command, to_scan, to_twist
++from dharma_control.utils.events import quiet_events
+ from dharma_control.utils.log import node_logger
+ from dharma_interfaces.msg import ControlStatus, HealthStatus, SectorScan
+ from dharma_interfaces.srv import SetMode
+@@ -45,6 +46,7 @@ class ControlMuxNode(DharmaNode):
+         self._cmd_pub = self.create_publisher(Twist, 'cmd_vel', COMMAND)
+         self._status_pub = self.latched(ControlStatus, 'control/status')
+         self._wire()
++        quiet_events(self)
+         self.add_shutdown_hook(self._stop_on_shutdown)
+         self._publish_zero()
+         self._publish_status(force=True)
+diff --git a/dharma_control/dharma_control/utils/events.py b/dharma_control/dharma_control/utils/events.py
+new file mode 100644
+index 0000000..b6e96b9
+--- /dev/null
++++ b/dharma_control/dharma_control/utils/events.py
+@@ -0,0 +1,34 @@
++"""No executor wakeup work for rclpy's default QoS event handlers (they only log)."""
++
++from __future__ import annotations
++
++from rclpy.callback_groups import CallbackGroup
++
++try:
++    from rclpy.event_handler import EventHandler  # Iron+
++except ImportError:
++    from rclpy.qos_event import QoSEventHandler as EventHandler
++
++
++class Unwaited(CallbackGroup):
++    """A callback group the executor never waits on."""
++
++    def can_execute(self, entity) -> bool:
++        """Never: the entity stays out of the wait set."""
++        return False
++
++    def beginning_execution(self, entity) -> bool:
++        """Never: no callback runs."""
++        return False
++
++    def ending_execution(self, entity) -> None:
++        """Nothing to release."""
++
++
++def quiet_events(node) -> int:
++    """Stop waiting on the QoS event handlers of node's entities; return how many."""
++    # rclpy's default handlers only log incompatible QoS, yet join every executor wait set
++    handlers = [w for w in node.waitables if isinstance(w, EventHandler)]
++    for handler in handlers:
++        handler.callback_group = Unwaited()
++    return len(handlers)
+diff --git a/dharma_control/test/ros/test_events.py b/dharma_control/test/ros/test_events.py
+new file mode 100644
+index 0000000..04cbfa8
+--- /dev/null
++++ b/dharma_control/test/ros/test_events.py
+@@ -0,0 +1,19 @@
++"""utils.events: the mux never waits on rclpy's QoS event handlers and still works."""
++
++from __future__ import annotations
++
++from geometry_msgs.msg import Twist
++from rclpy.executors import SingleThreadedExecutor
++
++from dharma_control.utils.events import EventHandler, Unwaited
++
++
++def test_the_mux_waits_on_no_qos_event_handler(make_rig):
++    rig = make_rig()
++    handlers = [w for w in rig.mux.waitables if isinstance(w, EventHandler)]
++    assert len(handlers) >= 8  # every publisher and subscription of the mux has one
++    assert all(isinstance(h.callback_group, Unwaited) for h in handlers)
++    assert not any(SingleThreadedExecutor().can_execute(h) for h in handlers)
++    start = len(rig.out.messages)
++    rig.stream(rig.nav, Twist(), 0.3)  # neutral: forwarded while armed
++    assert rig.outputs_since(start)
+diff --git a/dharma_navigation/dharma_navigation/docking_node.py b/dharma_navigation/dharma_navigation/docking_node.py
+index a8503af..906a130 100644
+--- a/dharma_navigation/dharma_navigation/docking_node.py
++++ b/dharma_navigation/dharma_navigation/docking_node.py
+@@ -21,6 +21,7 @@ from dharma_navigation.core.docking.state import ATTEMPT, D, DockInputs, PoseInp
+ from dharma_navigation.utils import conversions as conv
+ from dharma_navigation.utils import docking as dk
+ from dharma_navigation.utils.control_check import ControlFieldCheck
++from dharma_navigation.utils.polled import PolledTf, quiet_events
+ from dharma_utils.ros import COMMAND, LATCHED, SENSOR, DharmaNode, run
+ from dharma_utils.ros.time import monotonic
+ 
+@@ -35,6 +36,7 @@ class DockingNode(DharmaNode):
+         self.config = self.declare_config(DockingConfig)
+         self.robot = self.declare_robot()
+         self.lock = threading.RLock()
++        self._tf_cache = PolledTf(self)  # self.tf: /tf read at the lookups, not per message
+         self.docking = Docking(self.config.value, self.robot.can_strafe, self.limits())
+         self.control = (False, False, True)  # estop, remote, armed (no mux heard: armed)
+         self.battery: tuple[bool, float] | None = None  # (charging, monotonic time)
+@@ -60,6 +62,7 @@ class DockingNode(DharmaNode):
+         self.add_shutdown_hook(self.on_shutdown)
+         period = 1.0 / self.config.control_rate
+         self.every(period, self.locked(self.on_tick), group=group, on_error=self.fail)
++        quiet_events(self)
+         self.log.info('docking ready', tag=self.config.tag.frame, goal=self.config.goal.distance)
+ 
+     def locked(self, fn):
+diff --git a/dharma_navigation/dharma_navigation/obstacle_avoidance_node.py b/dharma_navigation/dharma_navigation/obstacle_avoidance_node.py
+index 70b56e5..9dbf233 100644
+--- a/dharma_navigation/dharma_navigation/obstacle_avoidance_node.py
++++ b/dharma_navigation/dharma_navigation/obstacle_avoidance_node.py
+@@ -13,6 +13,7 @@ from dharma_navigation.core.avoidance.base import travel_direction
+ from dharma_navigation.core.config.avoidance import AvoidanceConfig
+ from dharma_navigation.utils.conversions import avoidance_msg, scan_data
+ from dharma_navigation.utils.markers import avoidance_markers
++from dharma_navigation.utils.polled import Polled, quiet_events
+ from dharma_utils.ros import COMMAND, SENSOR, DharmaNode, run
+ from dharma_utils.ros.time import monotonic
+ 
+@@ -42,10 +43,12 @@ class ObstacleAvoidanceNode(DharmaNode):
+         )
+         self.markers_pub = self.create_publisher(MarkerArray, 'navigation/avoidance_markers', 1)
+         self.create_subscription(SectorScan, 'perception/sector_scan', self.on_scan, SENSOR)
+-        self.create_subscription(Twist, 'control/nav_cmd_vel', self.on_command, COMMAND)
++        # read at each scan (the newest command with its receive time), not on every command
++        self.command_in = Polled(self, Twist, 'control/nav_cmd_vel', COMMAND, raw=True)
+         self.last_scan = monotonic()
+         self.command = (0.0, -float('inf'))  # (vx of navigation's command, monotonic time)
+         self.every(1.0, self.watchdog, steady=True)
++        quiet_events(self)
+ 
+     def watchdog(self):
+         """Warn while no sector scan arrives (the follower stops on stale avoidance)."""
+@@ -66,12 +69,13 @@ class ObstacleAvoidanceNode(DharmaNode):
+         self.policy = self.build()
+         self.log.info('avoidance configured', policy=self.config.policy)
+ 
+-    def on_command(self, msg: Twist):
++    def on_command(self, msg: Twist, at: float):
+         """Keep navigation's forward speed: backward means the robot reverses."""
+-        self.command = (float(msg.linear.x), monotonic())
++        self.command = (float(msg.linear.x), at)
+ 
+     def direction(self, full_circle: bool) -> float:
+         """Return the direction of travel: pi while navigation reverses (360 deg scan only)."""
++        self.command_in.feed(self.on_command)
+         vx, at = self.command
+         if monotonic() - at > COMMAND_TIMEOUT_SEC:
+             vx = 0.0
+diff --git a/dharma_navigation/dharma_navigation/path_follower_node.py b/dharma_navigation/dharma_navigation/path_follower_node.py
+index 28a1b9e..42e48a2 100644
+--- a/dharma_navigation/dharma_navigation/path_follower_node.py
++++ b/dharma_navigation/dharma_navigation/path_follower_node.py
+@@ -27,6 +27,7 @@ from dharma_navigation.utils import conversions as conv
+ from dharma_navigation.utils.control_check import ControlFieldCheck
+ from dharma_navigation.utils.hooks import FollowerHooks
+ from dharma_navigation.utils.outputs import FollowerOutputs
++from dharma_navigation.utils.polled import Polled, PolledTf, feed_all, quiet_events
+ from dharma_navigation.utils.pose_wait import wait_for_pose
+ from dharma_utils.ros import COMMAND, LATCHED, SENSOR, DharmaNode, run
+ from dharma_utils.ros.time import monotonic
+@@ -44,6 +45,7 @@ class PathFollowerNode(DharmaNode):
+             for name in CONTROLLERS.names()
+         }
+         self.lock = threading.RLock()
++        self._tf_cache = PolledTf(self)  # self.tf: /tf read at the lookups, not per message
+         self.follower = Follower(self.config.value, self.robot.value, self.make_controller())
+         self.scan, self.avoidance, self.twist = None, None, None
+         self.waypoints_stamp, self.last_tick = None, None
+@@ -60,21 +62,23 @@ class PathFollowerNode(DharmaNode):
+         self.add_shutdown_hook(self.on_shutdown)
+         period = 1.0 / self.config.control_rate
+         self.every(period, self.locked(self.on_tick), group=self.state_group, on_error=self.fail)
++        quiet_events(self)
+ 
+     def subscriptions_and_services(self):
+         """Wire every input and service into the state group."""
+         group, sub = self.state_group, self.create_subscription
+         sub(WaypointPath, 'navigation/waypoints', self.locked(self.on_waypoints), LATCHED,
+             callback_group=group)  # fmt: skip
+-        sub(SectorScan, 'perception/safety_scan', self.on_scan, SENSOR, callback_group=group)
+-        sub(AvoidanceCommand, 'navigation/avoidance', self.on_avoidance, COMMAND,
+-            callback_group=group)  # fmt: skip
++        # read at the tick (the newest message with its receive time), not on every message
++        self.polled = [(Polled(self, *p[:3], raw=True), p[3]) for p in (
++            (SectorScan, 'perception/safety_scan', SENSOR, self.on_scan),
++            (AvoidanceCommand, 'navigation/avoidance', COMMAND, self.on_avoidance),
++            (Odometry, 'odom', SENSOR, self.on_odom))]  # fmt: skip
+         sub(ControlStatus, 'control/status', self.locked(self.on_control), LATCHED,
+             callback_group=group)  # fmt: skip
+         sub(LocalizationStatus, 'localization/status', self.locked(self.on_localization), LATCHED,
+             callback_group=group)  # fmt: skip
+         sub(BatteryState, 'battery', self.locked(self.on_battery), SENSOR, callback_group=group)
+-        sub(Odometry, 'odom', self.on_odom, SENSOR, callback_group=group)
+         srv = self.create_service
+         srv(SetPath, 'navigation/set_path', self.locked(self.on_set_path), callback_group=group)
+         for name, handler in (('stop', self.on_stop), ('pause', self.on_pause),
+@@ -110,6 +114,7 @@ class PathFollowerNode(DharmaNode):
+ 
+     def on_tick(self):
+         """Run one control tick and publish what it decided."""
++        feed_all(self.polled)  # before now: every receive time is <= now
+         now = monotonic()
+         dt = 1.0 / self.config.control_rate if self.last_tick is None else now - self.last_tick
+         self.last_tick = now
+@@ -216,21 +221,21 @@ class PathFollowerNode(DharmaNode):
+         response.success, response.message = self.follower.resume()
+         return response
+ 
+-    def on_scan(self, msg: SectorScan):
++    def on_scan(self, msg: SectorScan, at: float):
+         """Keep the safety scan as points with blocked sectors (in robot.frames.base)."""
+         data = conv.scan_data(msg)
+         sectors, centres = data.points(), data.points(edges=False)
+         blocked = sectors.any_blocked or msg.header.frame_id not in ('', self.robot.frames.base)
+-        self.scan = (sectors.points, centres.points, blocked, monotonic())
++        self.scan = (sectors.points, centres.points, blocked, at)
+ 
+-    def on_avoidance(self, msg: AvoidanceCommand):
++    def on_avoidance(self, msg: AvoidanceCommand, at: float):
+         """Keep the latest avoidance output."""
+-        self.avoidance = (conv.avoidance_out(msg), monotonic())
++        self.avoidance = (conv.avoidance_out(msg), at)
+ 
+-    def on_odom(self, msg: Odometry):
++    def on_odom(self, msg: Odometry, at: float):
+         """Keep the measured body twist (used to predict a slightly old pose)."""
+         t = msg.twist.twist
+-        self.twist = (Command(t.linear.x, t.linear.y, t.angular.z), monotonic())
++        self.twist = (Command(t.linear.x, t.linear.y, t.angular.z), at)
+ 
+     def on_control(self, msg: ControlStatus):
+         """Pause reasons from the control mux: estop (sticky), remote mode, not armed."""
+diff --git a/dharma_navigation/dharma_navigation/path_loader_node.py b/dharma_navigation/dharma_navigation/path_loader_node.py
+index e0face6..7a60308 100644
+--- a/dharma_navigation/dharma_navigation/path_loader_node.py
++++ b/dharma_navigation/dharma_navigation/path_loader_node.py
+@@ -11,6 +11,7 @@ from dharma_interfaces.srv import LoadPath
+ from dharma_navigation.core.config.loader import MAX_POINTS, LoaderConfig
+ from dharma_navigation.core.path.processing import process
+ from dharma_navigation.utils.conversions import nav_path, waypoint_path
++from dharma_navigation.utils.polled import quiet_events
+ from dharma_utils.io import (
+     PathError,
+     RouteError,
+@@ -36,6 +37,7 @@ class PathLoaderNode(DharmaNode):
+         self.create_service(LoadPath, 'navigation/load_path', self.on_load)
+         if self.config.republish_sec > 0.0:
+             self.every(self.config.republish_sec, self.publish_paths)
++        quiet_events(self)
+         start = self.config.route or self.remembered()
+         if start:
+             ok, message = self.load(start)
+diff --git a/dharma_navigation/dharma_navigation/planner_node.py b/dharma_navigation/dharma_navigation/planner_node.py
+index f0bdc11..a92a4ee 100644
+--- a/dharma_navigation/dharma_navigation/planner_node.py
++++ b/dharma_navigation/dharma_navigation/planner_node.py
+@@ -18,6 +18,7 @@ from dharma_navigation.core.planning.planner import Plan, Planner
+ from dharma_navigation.core.planning.session import Action, GoalSession, PlannerState
+ from dharma_navigation.utils import conversions as conv
+ from dharma_navigation.utils.clients import AsyncCall, call_and_wait
++from dharma_navigation.utils.polled import Polled, PolledTf, quiet_events
+ from dharma_navigation.utils.pose_wait import wait_for_pose
+ from dharma_utils.math import Pose2D
+ from dharma_utils.ros import LATCHED, SENSOR, DharmaNode, run
+@@ -31,6 +32,7 @@ class PlannerNode(DharmaNode):
+         super().__init__('planner_node', **kwargs)
+         self.config = self.declare_config(PlannerConfig)
+         self.robot = self.declare_robot()
++        self._tf_cache = PolledTf(self)  # self.tf: /tf read at the lookups, not per message
+         self.grid, self.costmap, self.scan, self.nav = None, None, None, None
+         self.session = GoalSession(self.config.monitor)
+         self.config.on_change(self.on_config)
+@@ -48,14 +50,16 @@ class PlannerNode(DharmaNode):
+         self.stop = self.create_client(Trigger, 'navigation/stop', callback_group=clients)
+         sub = self.create_subscription
+         sub(OccupancyGrid, '/map', self.on_map, LATCHED, callback_group=clients)
+-        sub(NavigationStatus, 'navigation/status', self.on_nav, LATCHED, callback_group=clients)
+-        sub(SectorScan, 'perception/safety_scan', self.on_scan, SENSOR, callback_group=clients)
++        # read when needed (the newest message with its receive time), not on every message
++        self.nav_in = Polled(self, NavigationStatus, 'navigation/status', LATCHED, raw=True)
++        self.scan_in = Polled(self, SectorScan, 'perception/safety_scan', SENSOR, raw=True)
+         self.create_service(PlanPath, 'planner/plan', self.on_plan, callback_group=work)
+         self.create_service(GoTo, 'planner/go_to', self.on_go_to, callback_group=work)
+         self.create_service(Trigger, 'planner/cancel', self.on_cancel, callback_group=cancel)
+         self.every(0.1, self.monitor, group=work)
+         self.every(1.0 / self.config.status_hz, self.publish_status, group=cancel)
+         self.publish_status()
++        quiet_events(self)
+ 
+     def on_map(self, msg: OccupancyGrid):
+         """Keep the map; the costmap is rebuilt on the next plan."""
+@@ -66,18 +70,18 @@ class PlannerNode(DharmaNode):
+             self.log.error('map not usable', error=str(error))
+         self.invalidate()
+ 
+-    def on_nav(self, msg: NavigationStatus):
++    def on_nav(self, msg: NavigationStatus, at: float):
+         """Keep the follower state."""
+         try:
+-            self.nav = (FollowerState(msg.state), monotonic())
++            self.nav = (FollowerState(msg.state), at)
+         except ValueError:
+             self.nav = None
+ 
+-    def on_scan(self, msg: SectorScan):
++    def on_scan(self, msg: SectorScan, at: float):
+         """Keep the safety scan obstacles; blocked sectors make it blind (never clear)."""
+         sectors = conv.scan_data(msg).points()
+         blind = sectors.any_blocked or msg.header.frame_id not in ('', self.robot.frames.base)
+-        self.scan = (sectors.points, blind, monotonic())
++        self.scan = (sectors.points, blind, at)
+ 
+     def on_config(self, old, new):
+         """Rebuild the costmap with the new parameters."""
+@@ -98,6 +102,7 @@ class PlannerNode(DharmaNode):
+         """Return (obstacle points in the map, error): fresh safety scan obstacles or a problem."""
+         if not self.config.use_live_obstacles:
+             return None, ''
++        self.scan_in.feed(self.on_scan)
+         if self.scan is None or monotonic() - self.scan[2] > self.config.scan_timeout_sec:
+             return None, 'no fresh safety scan to replan with'
+         points, blind, _ = self.scan
+@@ -228,6 +233,7 @@ class PlannerNode(DharmaNode):
+         """Follow the follower: arrival, blockage, failure, being stopped."""
+         if self.session.state is not PlannerState.FOLLOWING:
+             return
++        self.nav_in.feed(self.on_nav)
+         nav, received = self.nav or (None, -math.inf)
+         step = self.session.monitor(nav, received, monotonic(), self.robot_pose())
+         if step.action is Action.STOP:
+diff --git a/dharma_navigation/dharma_navigation/utils/polled.py b/dharma_navigation/dharma_navigation/utils/polled.py
+new file mode 100644
+index 0000000..ad3c016
+--- /dev/null
++++ b/dharma_navigation/dharma_navigation/utils/polled.py
+@@ -0,0 +1,160 @@
++"""Inputs read when the node needs them, not on every message (no executor wakeup per message)."""
++
++from __future__ import annotations
++
++import threading
++import time
++
++from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
++from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
++from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
++from rclpy.serialization import deserialize_message
++from tf2_msgs.msg import TFMessage
++
++from dharma_utils.ros import compat
++from dharma_utils.ros.tf import AUTHORITY, GLOBAL_TF, GLOBAL_TF_STATIC, TfCache
++from dharma_utils.ros.time import monotonic
++
++try:
++    from rclpy.event_handler import EventHandler  # Iron+
++except ImportError:
++    from rclpy.qos_event import QoSEventHandler as EventHandler
++
++TF_DEPTH = 1000
++"""/tf messages kept between two reads (5 s at 200 Hz): none is lost before it is read."""
++TF_DRAIN_SEC = 1.0
++"""/tf is also read this often when nothing looks a transform up."""
++
++
++class Unwaited(CallbackGroup):
++    """A callback group the executor never waits on: its entities are polled or unused."""
++
++    def can_execute(self, entity) -> bool:
++        """Never: the entity stays out of the wait set."""
++        return False
++
++    def beginning_execution(self, entity) -> bool:
++        """Never: no callback runs."""
++        return False
++
++    def ending_execution(self, entity) -> None:
++        """Nothing to release."""
++
++
++def quiet_events(node) -> int:
++    """Stop waiting on the QoS event handlers of node's entities; return how many."""
++    # rclpy's default handlers only log incompatible QoS, yet join every executor wait set
++    handlers = [w for w in node.waitables if isinstance(w, EventHandler)]
++    for handler in handlers:
++        handler.callback_group = Unwaited()
++    return len(handlers)
++
++
++def _unused(msg):
++    """Ignore a message (the callback of a polled subscription is never called)."""
++
++
++def _age(info, wall_ns: int, since: float) -> float:
++    """Return how long ago a message arrived: its wall-clock age, within the last read."""
++    stamp = info.get('received_timestamp', 0) if isinstance(info, dict) else 0
++    if not stamp:  # unknown: as old as the previous read (never younger than it may be)
++        return since
++    # bounded by the previous read: a wall-clock jump cannot move it beyond that
++    return min(max((wall_ns - stamp) * 1e-9, 0.0), since)
++
++
++class Polled:
++    """A subscription whose queue is read on demand, each message with its receive time."""
++
++    def __init__(self, node, msg_type, topic: str, qos, raw: bool = False):
++        self.msg_type, self.raw = msg_type, raw
++        self.sub = node.create_subscription(
++            msg_type, topic, _unused, qos, callback_group=Unwaited(), raw=raw
++        )
++        self.lock = threading.Lock()
++        self.taken_at = monotonic()
++
++    def take(self) -> list[tuple[object, float]]:
++        """Return (message, monotonic receive time) of every message queued, oldest first."""
++        with self.lock:
++            now, wall = monotonic(), time.time_ns()
++            since, self.taken_at = now - self.taken_at, now
++            taken = list(iter(self._take_one, None))
++        return [(msg, now - _age(info, wall, since)) for msg, info in taken]
++
++    def _take_one(self):
++        """Return (message, message info) of the oldest queued message, or None."""
++        handle = self.sub.handle
++        take = getattr(handle, 'take_message', None)  # Galactic+
++        with handle as capsule:
++            item = (
++                take(self.msg_type, self.raw)
++                if take is not None
++                else _rclpy.rclpy_take(capsule, self.msg_type, self.raw)  # Foxy
++            )
++        return item if item is None or isinstance(item, tuple) else (item, None)
++
++    def newest(self) -> tuple[object, float] | None:
++        """Return (decoded message, receive time) of the newest message queued, or None."""
++        taken = self.take()
++        if not taken:
++            return None
++        msg, at = taken[-1]
++        return (deserialize_message(msg, self.msg_type) if self.raw else msg), at
++
++    def feed(self, handler) -> None:
++        """Call handler(message, receive time) with the newest message queued, if any."""
++        newest = self.newest()
++        if newest is not None:
++            handler(*newest)
++
++
++def feed_all(inputs) -> None:
++    """Feed each (Polled, handler) pair of inputs its newest message."""
++    for polled, handler in inputs:
++        polled.feed(handler)
++
++
++class PolledTf(TfCache):
++    """TfCache whose /tf queue enters the buffer at the lookups, not per message."""
++
++    def __init__(self, node, cache_sec: float = 10.0):
++        self.node = node
++        self.buffer = compat.tf_buffer(cache_sec)
++        self._static = {}
++        self.error = ''
++        self.drain_lock = threading.Lock()
++        group = ReentrantCallbackGroup()
++        dynamic = QoSProfile(
++            depth=TF_DEPTH, durability=DurabilityPolicy.VOLATILE, history=HistoryPolicy.KEEP_LAST
++        )
++        latched = QoSProfile(
++            depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL, history=HistoryPolicy.KEEP_LAST
++        )
++        self.dynamic = Polled(node, TFMessage, GLOBAL_TF, dynamic)
++        self.static_sub = node.create_subscription(
++            TFMessage, GLOBAL_TF_STATIC, self.static_callback, latched, callback_group=group
++        )
++        self.timer = node.every(TF_DRAIN_SEC, self.drain, group=group, steady=True)
++
++    def drain(self):
++        """Add the queued /tf transforms to the buffer, in arrival order."""
++        with self.drain_lock:
++            for msg, _ in self.dynamic.take():
++                for transform in msg.transforms:
++                    self.buffer.set_transform(transform, AUTHORITY)
++
++    def static_callback(self, msg: TFMessage):
++        """Add static transforms to the buffer."""
++        for transform in msg.transforms:
++            self.buffer.set_transform_static(transform, AUTHORITY)
++
++    def lookup(self, target: str, source: str, stamp=None):
++        """Return target <- source at stamp (None: the latest common time), or None."""
++        self.drain()
++        return super().lookup(target, source, stamp)
++
++    def edge_ages(self) -> dict[str, tuple[str, float]]:
++        """Return child -> (parent, age of its newest transform) for every dynamic edge."""
++        self.drain()
++        return super().edge_ages()
+diff --git a/dharma_navigation/test/ros/ros_rig.py b/dharma_navigation/test/ros/ros_rig.py
+index 400ac54..2503e9b 100644
+--- a/dharma_navigation/test/ros/ros_rig.py
++++ b/dharma_navigation/test/ros/ros_rig.py
+@@ -21,6 +21,7 @@ class World:
+         self.pose = pose
+         self.blind = False
+         self.hidden = False
++        self.silent = False  # no safety scan
+         self.tf = TransformBroadcaster(self.node)
+         self.scan_pub = self.node.create_publisher(SectorScan, 'perception/safety_scan', 10)
+         self.avoid_pub = self.node.create_publisher(AvoidanceCommand, 'navigation/avoidance', 10)
+@@ -41,7 +42,8 @@ class World:
+         scan.header.frame_id = 'base_link'
+         scan.header.stamp = t.header.stamp
+         scan.ranges = [0.0 if self.blind else 8.0] * n
+-        self.scan_pub.publish(scan)
++        if not self.silent:
++            self.scan_pub.publish(scan)
+         self.avoid_pub.publish(AvoidanceCommand(velocity_scale=1.0))
+ 
+ 
+diff --git a/dharma_navigation/test/ros/test_path_follower_node.py b/dharma_navigation/test/ros/test_path_follower_node.py
+index ac145e3..f506698 100644
+--- a/dharma_navigation/test/ros/test_path_follower_node.py
++++ b/dharma_navigation/test/ros/test_path_follower_node.py
+@@ -89,6 +89,28 @@ def test_follow_pause_estop_resume_and_shutdown(ros):
+         world.node.destroy_node()
+ 
+ 
++def test_a_silent_safety_scan_stops_the_robot(ros):
++    """The polled scan keeps its receive time: no new scan for scan_timeout_sec is a stop."""
++    follower, world, cmds, status, spinner = start_rig('follower_world_e')
++    try:
++        node = world.node
++        assert call(spinner, node, SetPath, 'navigation/set_path', waypoints=line()).success
++        assert wait_for(lambda: follower.pose_input() is not None, 5.0)
++        assert call(spinner, node, Trigger, 'navigation/start').success
++        assert wait_for(lambda: moving(cmds), 5.0), status.last
++        world.silent = True
++        silent = time.monotonic()
++        assert wait_for(lambda: zero(cmds) and 'SCAN_STALE' in status.last.message, 3.0)
++        timeout = follower.config.safety.scan_timeout_sec
++        assert time.monotonic() - silent >= timeout - 0.05  # not stale before the timeout
++        world.silent = False
++        assert wait_for(lambda: moving(cmds), 5.0), status.last
++    finally:
++        spinner.stop()
++        follower.destroy_node()
++        world.node.destroy_node()
++
++
+ def test_invalid_parameters_are_rejected(ros):
+     """F11: out-of-range or inconsistent values are refused, the old value is kept."""
+     follower, world, _, _, spinner = start_rig('follower_world_b')
+diff --git a/dharma_navigation/test/ros/test_polled.py b/dharma_navigation/test/ros/test_polled.py
+new file mode 100644
+index 0000000..06cba29
+--- /dev/null
++++ b/dharma_navigation/test/ros/test_polled.py
+@@ -0,0 +1,208 @@
++"""utils.polled: the same messages, receive times and transforms as callback subscriptions."""
++
++from __future__ import annotations
++
++import math
++import threading
++import time
++
++from geometry_msgs.msg import TransformStamped
++from nav_msgs.msg import Odometry
++import numpy as np
++import pytest
++import rclpy
++from rclpy.executors import SingleThreadedExecutor
++from ros_rig import spin
++from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
++
++from dharma_navigation.utils.polled import (
++    EventHandler,
++    Polled,
++    PolledTf,
++    Unwaited,
++    _age,
++    quiet_events,
++)
++from dharma_utils.ros import LATCHED, SENSOR, DharmaNode
++from dharma_utils.ros.tf import TfCache
++from dharma_utils.testing import wait_for
++
++
++def odom(x: float) -> Odometry:
++    msg = Odometry()
++    msg.twist.twist.linear.x = float(x)
++    return msg
++
++
++def test_receive_age_is_bounded_by_the_previous_read():
++    received = {'received_timestamp': 1_000_000_000}
++    assert _age(received, 1_300_000_000, 1.0) == pytest.approx(0.3)
++    assert _age(received, 9_000_000_000, 0.05) == 0.05  # wall clock jumped forward
++    assert _age(received, 900_000_000, 0.05) == 0.0  # wall clock jumped back
++    assert _age({}, 0, 0.05) == 0.05 and _age(None, 0, 0.05) == 0.05  # unknown: oldest
++
++
++def test_newest_message_with_its_receive_time_and_no_callback(ros):
++    node, source = rclpy.create_node('polled_a'), rclpy.create_node('polled_a_source')
++    polled = Polled(node, Odometry, 'polled_odom', SENSOR, raw=True)
++    pub = source.create_publisher(Odometry, 'polled_odom', SENSOR)
++    spinner = spin(node, source)
++    try:
++        assert isinstance(polled.sub.callback_group, Unwaited)
++        assert not SingleThreadedExecutor().can_execute(polled.sub)  # never in the wait set
++        assert wait_for(lambda: pub.get_subscription_count() > 0, 5.0)
++        sent = []
++        for x in (1.0, 2.0, 3.0):
++            pub.publish(odom(x))
++            sent.append(time.monotonic())
++            time.sleep(0.02)
++        time.sleep(0.3)
++        before = time.monotonic()
++        msg, at = polled.newest()
++        assert msg.twist.twist.linear.x == 3.0
++        assert sent[-1] - 0.002 <= at <= sent[-1] + 0.05, at - sent[-1]  # received, not read
++        assert before - at > 0.25
++        assert polled.newest() is None
++        for x in (4.0, 5.0):
++            pub.publish(odom(x))
++            time.sleep(0.02)
++        time.sleep(0.1)
++        taken = polled.take()
++        assert [m for m, _ in taken] and all(isinstance(m, bytes) for m, _ in taken)
++        times = [at for _, at in taken]
++        assert times == sorted(times) and before <= times[0] <= time.monotonic()
++    finally:
++        spinner.stop()
++        node.destroy_node()
++        source.destroy_node()
++
++
++def test_polled_matches_a_callback_subscription(ros):
++    """At every 20 Hz read the newest message is the callback's (or newer), received earlier."""
++    node, source = rclpy.create_node('polled_b'), rclpy.create_node('polled_b_source')
++    latest, lock = [None], threading.Lock()
++
++    def on_odom(msg):
++        with lock:
++            latest[0] = (msg.twist.twist.linear.x, time.monotonic())
++
++    node.create_subscription(Odometry, 'polled_odom_b', on_odom, SENSOR)
++    polled = Polled(node, Odometry, 'polled_odom_b', SENSOR, raw=True)
++    pub = source.create_publisher(Odometry, 'polled_odom_b', SENSOR)
++    count = [0]
++
++    def publish():
++        count[0] += 1
++        pub.publish(odom(count[0]))
++
++    spinner = spin(node, source)
++    try:
++        assert wait_for(lambda: pub.get_subscription_count() >= 2, 5.0)
++        source.create_timer(1.0 / 40.0, publish)
++        kept, same = None, 0
++        end = time.monotonic() + 1.5
++        while time.monotonic() < end:
++            time.sleep(0.05)
++            with lock:
++                seen = latest[0]
++            newest = polled.newest()
++            if newest is not None:
++                kept = (newest[0].twist.twist.linear.x, newest[1])
++            if seen is None:
++                continue
++            assert kept is not None and kept[0] >= seen[0]
++            if kept[0] == seen[0]:
++                same += 1
++                assert seen[1] - 0.05 <= kept[1] <= seen[1] + 0.002, kept[1] - seen[1]
++        assert same >= 3  # a busy machine delays the callbacks, never the polled read
++    finally:
++        spinner.stop()
++        node.destroy_node()
++        source.destroy_node()
++
++
++def test_latched_newest_reaches_a_late_read(ros):
++    """A latched message published before the subscription is read later, with its time."""
++    source, node = rclpy.create_node('polled_c_source'), rclpy.create_node('polled_c')
++    pub = source.create_publisher(Odometry, 'polled_latched', LATCHED)
++    pub.publish(odom(7.0))
++    polled = Polled(node, Odometry, 'polled_latched', LATCHED)
++    spinner = spin(node, source)
++    try:
++        got = []
++        assert wait_for(lambda: got.append(polled.newest()) or got[-1] is not None, 5.0)
++        assert got[-1][0].twist.twist.linear.x == 7.0 and got[-1][1] <= time.monotonic()
++    finally:
++        spinner.stop()
++        node.destroy_node()
++        source.destroy_node()
++
++
++def transform(parent: str, child: str, stamp, x: float, yaw: float) -> TransformStamped:
++    t = TransformStamped()
++    t.header.stamp, t.header.frame_id, t.child_frame_id = stamp, parent, child
++    t.transform.translation.x = x
++    t.transform.rotation.z, t.transform.rotation.w = math.sin(yaw / 2), math.cos(yaw / 2)
++    return t
++
++
++def test_polled_tf_gives_the_lookups_of_tf_cache(ros):
++    """Same buffer content: identical latest and past transforms, also through a static edge."""
++    node, source = DharmaNode('polled_tf'), rclpy.create_node('polled_tf_source')
++    callback, polled = TfCache(node), PolledTf(node)
++    dynamic, static = TransformBroadcaster(source), StaticTransformBroadcaster(source)
++    now = source.get_clock().now
++    static.sendTransform(transform('base_link', 'laser', now().to_msg(), 0.2, 0.0))
++    ticks, stamps = [0], []
++
++    def publish():
++        ticks[0] += 1
++        i, stamp = ticks[0], now().to_msg()
++        stamps.append(stamp)
++        dynamic.sendTransform(transform('odom', 'base_link', stamp, 0.01 * i, 0.02 * i))
++        if i % 4 == 0:
++            dynamic.sendTransform(transform('map', 'odom', stamp, 1.0 + 0.001 * i, 0.001 * i))
++
++    spinner = spin(node, source)
++    try:
++        timer = source.create_timer(1.0 / 40.0, publish)
++        end = time.monotonic() + 1.5
++        while time.monotonic() < end:  # polled lookups while the transforms flow
++            time.sleep(0.1)
++            polled.lookup('map', 'base_link')
++        timer.cancel()
++        time.sleep(0.3)
++        for target, frame in (('map', 'base_link'), ('map', 'laser'), ('odom', 'base_link')):
++            a, b = callback.lookup(target, frame), polled.lookup(target, frame)
++            assert a is not None and b is not None
++            assert np.array_equal(a.matrix, b.matrix) and a.stamp == b.stamp
++        for stamp in stamps[-30:-5]:
++            a = callback.lookup('odom', 'base_link', stamp)
++            b = polled.lookup('odom', 'base_link', stamp)
++            assert a is not None and b is not None and np.array_equal(a.matrix, b.matrix)
++        assert set(callback.edge_ages()) == set(polled.edge_ages())
++    finally:
++        spinner.stop()
++        node.destroy_node()
++        source.destroy_node()
++
++
++def test_quiet_events_leave_the_handlers_out_of_the_wait_set(ros):
++    """Only the default QoS event handlers stop being waited on; the node still works."""
++    node, source = DharmaNode('polled_quiet'), rclpy.create_node('polled_quiet_source')
++    got = []
++    node.create_subscription(Odometry, 'polled_quiet_odom', got.append, SENSOR)
++    node.create_publisher(Odometry, 'polled_quiet_out', SENSOR)
++    pub = source.create_publisher(Odometry, 'polled_quiet_odom', SENSOR)
++    handlers = [w for w in node.waitables if isinstance(w, EventHandler)]
++    assert quiet_events(node) == len(handlers) >= 3  # parameter events, odom in and out
++    executor = SingleThreadedExecutor()
++    assert not any(executor.can_execute(h) for h in handlers)
++    spinner = spin(node, source)
++    try:
++        assert wait_for(lambda: pub.get_subscription_count() > 0, 5.0)
++        assert wait_for(lambda: pub.publish(odom(1.0)) or len(got) > 0, 5.0)
++    finally:
++        spinner.stop()
++        node.destroy_node()  # the handlers are destroyed with their entities
++        source.destroy_node()

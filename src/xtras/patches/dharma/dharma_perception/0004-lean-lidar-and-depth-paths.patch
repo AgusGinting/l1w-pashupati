@@ -1,0 +1,524 @@
+--- a/dharma_perception/core/blindness.py
++++ b/dharma_perception/core/blindness.py
+@@ -17,16 +17,24 @@
+ 
+ 
+ def check_blind(
+-    xyz: np.ndarray, min_points: int, regions: int = 1, min_region_points: int = 0
++    xyz: np.ndarray,
++    min_points: int,
++    regions: int = 1,
++    min_region_points: int = 0,
++    keep: np.ndarray | None = None,
+ ) -> Blindness:
+     """Check a cloud (sensor frame): min_points in total, min_region_points per azimuth region."""
+     xyz = np.asarray(xyz, dtype=float).reshape(-1, 3)
+-    if len(xyz) < min_points:
+-        return Blindness(True, f'{len(xyz)} points (min {min_points})')
++    # keep: True for the points that count (None: all), counted without copying the cloud
++    count = len(xyz) if keep is None else int(np.count_nonzero(keep))
++    if count < min_points:
++        return Blindness(True, f'{count} points (min {min_points})')
+     if min_region_points <= 0 or regions <= 1:
+-        if len(xyz) < min_region_points:
+-            return Blindness(True, f'{len(xyz)} points (min {min_region_points})')
++        if count < min_region_points:
++            return Blindness(True, f'{count} points (min {min_region_points})')
+         return Blindness(False)
++    if keep is not None:
++        xyz = xyz[keep]
+     azimuth = np.mod(np.arctan2(xyz[:, 1], xyz[:, 0]) + math.pi, 2.0 * math.pi)
+     index = np.minimum((azimuth / (2.0 * math.pi / regions)).astype(np.int64), regions - 1)
+     counts = np.bincount(index, minlength=regions)
+--- a/dharma_perception/core/depth.py
++++ b/dharma_perception/core/depth.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass, field
++from functools import cached_property
+ import math
+ 
+ import numpy as np
+@@ -54,7 +55,14 @@
+     height = np.asarray(height, dtype=float).reshape(-1)
+     floor = Floor()
+     for window in FLOOR_WINDOWS:
+-        near = np.abs(height - (floor.a * x + floor.b * y + floor.c)) <= window
++        if floor.fitted:  # the same operations as height - (a x + b y + c), fewer arrays
++            residual = floor.a * x
++            residual += floor.b * y
++            residual += floor.c
++            np.subtract(height, residual, out=residual)
++            near = np.abs(residual, out=residual) <= window
++        else:  # the nominal floor (0, 0, 0): the residual is the height itself
++            near = np.abs(height) <= window
+         count = int(np.count_nonzero(near))
+         if count < FLOOR_MIN_POINTS:
+             return Floor(note=f'{count} floor points (min {FLOOR_MIN_POINTS})')
+@@ -109,10 +117,15 @@
+         if not len(xy):
+             return None
+         dx, dy = xy[:, 0] - origin[0], xy[:, 1] - origin[1]
+-        azimuth = np.arctan2(dy, dx)
+-        heading = math.atan2(float(np.sin(azimuth).mean()), float(np.cos(azimuth).mean()))
+-        rel = _wrap(azimuth - heading)
+         r = np.hypot(dx, dy)
++        # Unit vectors instead of sin / cos of the azimuths: the same mean direction to float
++        # noise, one pass of trigonometry instead of three. A point on the origin: azimuth 0.
++        on = r > 0.0
++        ux = np.divide(dx, r, out=np.ones_like(r), where=on)
++        uy = np.divide(dy, r, out=np.zeros_like(r), where=on)
++        heading = math.atan2(float(uy.mean()), float(ux.mean()))
++        c, s = math.cos(heading), math.sin(heading)
++        rel = np.arctan2(c * uy - s * ux, c * ux + s * uy)  # azimuth - heading, wrapped
+         low, high, near, far = float(rel.min()), float(rel.max()), float(r.min()), float(r.max())
+         return View(float(origin[0]), float(origin[1]), heading, low, high, near, far)
+ 
+@@ -137,7 +150,12 @@
+     points: int = 0  # off the robot body, within range_max
+     floor: Floor = field(default_factory=Floor)
+     reason: str = ''
+-    view: View | None = None
++    seen: View | tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
++
++    @cached_property
++    def view(self) -> View | None:
++        """Where the camera saw; from seen (points, camera xy) on first use, not per cloud."""
++        return View.of(*self.seen) if isinstance(self.seen, tuple) else self.seen
+ 
+     @staticmethod
+     def unusable(reason: str) -> DepthCloud:
+@@ -156,19 +174,24 @@
+     def index(self, xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+         """Return the (row, column) of every point and whether it lies on the grid."""
+         ij = np.floor((np.asarray(xy, dtype=float).reshape(-1, 2) + self.half) / self.cell)
+-        inside = ((ij >= 0) & (ij < self.size)).all(axis=1)
++        i, j = ij[:, 0], ij[:, 1]  # column by column: .all(axis=1) is slow
++        inside = (i >= 0) & (i < self.size) & (j >= 0) & (j < self.size)
+         return ij.astype(np.int64), inside
+ 
+     def grown(self, xy: np.ndarray, radius: float) -> np.ndarray:
+         """Return the cells (size x size) within radius cells of a point (a box, not a disc)."""
+         ij, inside = self.index(xy)
+         r = math.ceil(radius / self.cell - 1e-9)
+-        occupied = np.zeros((self.size + 2 * r, self.size + 2 * r), dtype=np.int32)
+-        occupied[ij[inside, 0] + r, ij[inside, 1] + r] = 1
+-        total = np.zeros((occupied.shape[0] + 1, occupied.shape[1] + 1), dtype=np.int32)
+-        total[1:, 1:] = occupied.cumsum(axis=0).cumsum(axis=1)
+-        w = 2 * r + 1
+-        return (total[w:, w:] - total[:-w, w:] - total[w:, :-w] + total[:-w, :-w]) > 0
++        n = self.size
++        occupied = np.zeros((n + 2 * r, n + 2 * r), dtype=bool)
++        occupied[ij[inside, 0] + r, ij[inside, 1] + r] = True
++        rows = occupied[:n].copy()  # the box as two strips (rows, then columns): no cumsum
++        for k in range(1, 2 * r + 1):
++            rows |= occupied[k : k + n]
++        grown = rows[:, :n].copy()
++        for k in range(1, 2 * r + 1):
++            grown |= rows[:, k : k + n]
++        return grown
+ 
+     def contains(self, grown: np.ndarray, xy: np.ndarray) -> np.ndarray:
+         """Return True for the points on a grown cell."""
+@@ -203,9 +226,10 @@
+         d, f = self.config.depth, self.config.filter
+         xyz = np.asarray(xyz, dtype=float).reshape(-1, 3)
+         squared = np.einsum('ij,ij->i', xyz, xyz)
+-        xyz = xyz[(squared >= MIN_RANGE**2) & (squared <= d.range_max**2)]
++        # np.compress picks rows at a third of the cost of xyz[mask], the same values
++        xyz = np.compress((squared >= MIN_RANGE**2) & (squared <= d.range_max**2), xyz, axis=0)
+         base = transform_points(sensor_to_base, xyz)
+-        base = base[~self_mask(base, self.robot.footprint, f.self_margin)]
++        base = np.compress(~self_mask(base, self.robot.footprint, f.self_margin), base, axis=0)
+         if len(base) < d.min_points:
+             self.reset()
+             return DepthCloud.unusable(f'camera blind: {len(base)} points (min {d.min_points})')
+@@ -214,7 +238,7 @@
+             return DepthCloud.unusable('no roll/pitch of the base (odom -> base TF)')
+         leveled = level(base, tilt)
+         xy, height = leveled[:, :2], leveled[:, 2] + self.robot.base_height
+-        view = View.of(xy, level(sensor_to_base[:3, 3], tilt)[0, :2])
++        seen = (xy, level(sensor_to_base[:3, 3], tilt)[0, :2])  # the View: only if merged
+         floor = Floor(note='floor_fit off')
+         if d.floor_fit:
+             floor = fit_floor(xy, height, math.radians(d.floor_max_tilt_deg), d.floor_max_offset)
+@@ -224,7 +248,7 @@
+         keep = dense(xy, d.cell_size, d.cell_points)
+         xy, height = xy[keep], height[keep]
+         keep = self._confirmed(xy, stamp)
+-        return DepthCloud(Obstacles(xy[keep], height[keep]), len(base), floor, view=view)
++        return DepthCloud(Obstacles(xy[keep], height[keep]), len(base), floor, seen=seen)
+ 
+     def _confirmed(self, xy: np.ndarray, stamp: float) -> np.ndarray:
+         """Return True for the points near an obstacle cell of the previous cloud; keep these."""
+--- a/dharma_perception/core/filtering.py
++++ b/dharma_perception/core/filtering.py
+@@ -108,7 +108,13 @@
+ ) -> Obstacles:
+     """Return the points that can block the robot, leveled and within the height band."""
+     points = np.asarray(points, dtype=float).reshape(-1, 3)
+-    points = points[~self_mask(points, footprint, config.self_margin)]
++    off_robot = ~self_mask(points, footprint, config.self_margin)
++    if tilt is None and not config.ground_segmentation:  # one mask, one copy of the points
++        height = points[:, 2] + base_height
++        keep = off_robot & (height >= config.height_min) & (height <= config.height_max)
++        xy = np.compress(keep, points, axis=0)[:, :2]  # rows: cheaper than points[keep, :2]
++        return Obstacles(np.ascontiguousarray(xy), height[keep])
++    points = points[off_robot]
+     leveled = level(points, tilt)
+     xy, height = leveled[:, :2], leveled[:, 2] + base_height
+     if config.ground_segmentation and len(height):
+--- a/dharma_perception/core/livox.py
++++ b/dharma_perception/core/livox.py
+@@ -84,9 +84,12 @@
+     tags = np.ndarray(
+         (count,), dtype=np.uint8, buffer=body, offset=offset + TAG_OFFSET, strides=(POINT_STRIDE,)
+     )
++    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]  # column by column: .all(axis=1) is slow
+     with np.errstate(invalid='ignore'):  # numpy < 1.15 warns on NaN comparisons
+-        keep = np.isfinite(xyz).all(axis=1) & (xyz != 0.0).any(axis=1)
+-    return LivoxScan(sec, nanosec, frame_id, xyz[keep].astype(np.float32), tags[keep].copy())
++        keep = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
++        keep &= (x != 0.0) | (y != 0.0) | (z != 0.0)
++    xyz = np.compress(keep, xyz, axis=0)  # rows: cheaper than xyz[keep]
++    return LivoxScan(sec, nanosec, frame_id, xyz.astype(np.float32, copy=False), tags[keep])
+ 
+ 
+ def noise_mask(tags: np.ndarray, fields: tuple[str, ...], level: int = 2) -> np.ndarray:
+--- a/dharma_perception/core/pipeline.py
++++ b/dharma_perception/core/pipeline.py
+@@ -85,13 +85,17 @@
+ 
+     def process(self, frame: Frame, depth: DepthCloud | None = None) -> ScanResult:
+         """Return the scans of one cloud; BLOCKED when the cloud or the leveling is unusable."""
+-        xyz = np.asarray(frame.xyz, dtype=float).reshape(-1, 3)
+-        if frame.tags is not None and self._noise_fields:
+-            xyz = xyz[~noise_mask(frame.tags, self._noise_fields, self.config.filter.noise_level)]
++        xyz = np.asarray(frame.xyz).reshape(-1, 3)
++        if frame.tags is not None and self._noise_fields:  # dropped before the float64 copy
++            noise = noise_mask(frame.tags, self._noise_fields, self.config.filter.noise_level)
++            if noise.shape != xyz.shape[:1]:  # as xyz[~noise] raised; np.compress would cut
++                raise IndexError(f'{len(noise)} tags for {len(xyz)} points')
++            xyz = np.compress(~noise, xyz, axis=0)  # rows: cheaper than xyz[~noise]
++        xyz = np.asarray(xyz, dtype=float)
+         base = transform_points(frame.sensor_to_base, xyz)
+-        on_robot = self_mask(base, self.robot.footprint, self.config.filter.self_margin)
++        off_robot = ~self_mask(base, self.robot.footprint, self.config.filter.self_margin)
+         b = self.config.blind
+-        blind = check_blind(xyz[~on_robot], b.min_points, b.regions, b.min_region_points)
++        blind = check_blind(xyz, b.min_points, b.regions, b.min_region_points, off_robot)
+         if blind.blind:
+             return self.blocked(f'LiDAR blind: {blind.reason}')
+         if self.config.filter.level_source == 'tf' and frame.tilt is None:
+@@ -99,10 +103,9 @@
+         d = self.config.depth
+         if d.enabled and d.required and (depth is None or depth.reason):
+             return self.blocked(f'depth camera: {"no cloud" if depth is None else depth.reason}')
+-        obstacles = obstacle_points(
+-            base[~on_robot], self.robot.footprint, self.robot.base_height,
+-            self.config.filter, frame.tilt,
+-        )  # fmt: skip
++        obstacles = obstacle_points(  # drops the points on the robot itself
++            base, self.robot.footprint, self.robot.base_height, self.config.filter, frame.tilt
++        )
+         usable = depth is not None and not depth.reason
+         seen = depth.obstacles if usable else Obstacles.empty()
+         if frame.dock is not None:
+--- a/dharma_perception/utils/conversions.py
++++ b/dharma_perception/utils/conversions.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import array
++
+ import numpy as np
+ 
+ from dharma_interfaces.msg import SectorScan
+@@ -15,5 +17,6 @@
+     msg.angle_min = float(layout.angle_min)
+     msg.angle_increment = float(layout.increment)
+     msg.range_max = float(layout.range_max)
+-    msg.ranges = np.asarray(ranges, dtype=np.float32).tolist()
++    # array('f'): the same float32 values, without the message's per-value Python checks
++    msg.ranges = array.array('f', np.asarray(ranges, dtype=np.float32).tobytes())
+     return msg
+--- /dev/null
++++ b/test/unit/test_lean_paths.py
+@@ -0,0 +1,264 @@
++"""The leaner Livox, blindness, band, floor and confirmation paths give exactly the originals."""
++
++from __future__ import annotations
++
++import math
++
++from depth_scene import l1w_mount, render
++from livox_pack import pack
++import numpy as np
++import pytest
++from std_msgs.msg import Header
++
++from dharma_perception.core.blindness import check_blind
++from dharma_perception.core.config import DepthConfig, FilterConfig, PerceptionConfig
++from dharma_perception.core.depth import (
++    FLOOR_MIN_POINTS,
++    FLOOR_MIN_SPREAD,
++    FLOOR_WINDOWS,
++    CellGrid,
++    DepthFilter,
++    Floor,
++    View,
++    fit_floor,
++)
++from dharma_perception.core.filtering import Obstacles, level, obstacle_points, self_mask
++from dharma_perception.core.livox import parse_custom_msg
++from dharma_perception.core.pipeline import Frame, SectorPipeline
++from dharma_perception.core.sectors import SectorLayout
++from dharma_perception.utils.conversions import sector_scan
++from dharma_utils.math import default_rng, make_transform, quat_from_rpy, transform_points
++from dharma_utils.robot import Footprint, RobotProfile
++
++# --- the original implementations, the reference ---------------------------------------------
++
++
++def old_keep(xyz):
++    return np.isfinite(xyz).all(axis=1) & (xyz != 0.0).any(axis=1)
++
++
++def old_check_blind(xyz, min_points, regions, min_region_points, keep):
++    return check_blind(xyz[keep], min_points, regions, min_region_points)
++
++
++def old_obstacle_points(points, footprint, base_height, config, tilt):
++    points = np.asarray(points, dtype=float).reshape(-1, 3)
++    points = points[~self_mask(points, footprint, config.self_margin)]
++    leveled = level(points, tilt)
++    xy, height = leveled[:, :2], leveled[:, 2] + base_height
++    keep = (height >= config.height_min) & (height <= config.height_max)
++    return Obstacles(xy[keep], height[keep])
++
++
++def old_grown(grid, xy, radius):
++    ij, inside = grid.index(xy)
++    r = math.ceil(radius / grid.cell - 1e-9)
++    occupied = np.zeros((grid.size + 2 * r, grid.size + 2 * r), dtype=np.int32)
++    occupied[ij[inside, 0] + r, ij[inside, 1] + r] = 1
++    total = np.zeros((occupied.shape[0] + 1, occupied.shape[1] + 1), dtype=np.int32)
++    total[1:, 1:] = occupied.cumsum(axis=0).cumsum(axis=1)
++    w = 2 * r + 1
++    return (total[w:, w:] - total[:-w, w:] - total[w:, :-w] + total[:-w, :-w]) > 0
++
++
++def old_view(xy, origin):
++    dx, dy = xy[:, 0] - origin[0], xy[:, 1] - origin[1]
++    azimuth = np.arctan2(dy, dx)
++    heading = math.atan2(float(np.sin(azimuth).mean()), float(np.cos(azimuth).mean()))
++    rel = np.mod(azimuth - heading + math.pi, 2.0 * math.pi) - math.pi
++    r = np.hypot(dx, dy)
++    return heading, float(rel.min()), float(rel.max()), float(r.min()), float(r.max())
++
++
++def old_fit_floor(xy, height, max_tilt, max_offset):
++    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
++    x, y = np.ascontiguousarray(xy[:, 0]), np.ascontiguousarray(xy[:, 1])
++    height = np.asarray(height, dtype=float).reshape(-1)
++    floor = Floor()
++    for window in FLOOR_WINDOWS:
++        near = np.abs(height - (floor.a * x + floor.b * y + floor.c)) <= window
++        count = int(np.count_nonzero(near))
++        if count < FLOOR_MIN_POINTS:
++            return Floor(note=f'{count} floor points (min {FLOOR_MIN_POINTS})')
++        xs, ys, zs = x[near], y[near], height[near]
++        mx, my, mz = float(xs.mean()), float(ys.mean()), float(zs.mean())
++        xs, ys, zs = xs - mx, ys - my, zs - mz
++        cov = np.array([[xs @ xs, xs @ ys], [xs @ ys, ys @ ys]]) / count
++        spread = math.sqrt(max(0.0, float(np.linalg.eigvalsh(cov)[0])))
++        if spread < FLOOR_MIN_SPREAD:
++            return Floor(note=f'floor points on a line ({spread:.2f} m across)')
++        a, b = np.linalg.solve(cov, np.array([xs @ zs, ys @ zs]) / count)
++        floor = Floor(float(a), float(b), float(mz - a * mx - b * my), True)
++    if floor.tilt > max_tilt:
++        return Floor(note=f'fit tilted {math.degrees(floor.tilt):.1f} deg')
++    if abs(floor.c) > max_offset:
++        return Floor(note=f'fit {floor.c:+.2f} m off the floor under the robot')
++    return floor
++
++
++# --- inputs -----------------------------------------------------------------------------------
++
++
++def lidar_clouds(seed=3):
++    """Yield (N, 3) clouds with zeros, NaN, inf, points on the robot and on the band limits."""
++    rng = default_rng(seed)
++    yield np.empty((0, 3))
++    yield np.zeros((4, 3))
++    for n in (1, 7, 100, 5000, 20000):
++        xyz = rng.uniform(-6.0, 6.0, (n, 3))
++        xyz[:, 2] = rng.uniform(-0.8, 1.5, n)
++        xyz[::9] = 0.0
++        xyz[1::13, rng.integers(0, 3)] = 0.0  # one coordinate zero: a valid point
++        xyz[2::17, 0] = np.nan
++        xyz[3::19, 1] = np.inf
++        xyz[4::23, 2] = -np.inf
++        xyz[5::7, 2] = np.round(xyz[5::7, 2], 1)  # heights on the band limits
++        xyz[6::11, :2] = rng.uniform(-0.3, 0.3, (len(xyz[6::11]), 2))  # on the robot
++        yield xyz
++
++
++FOOTPRINT = Footprint(front=0.31, rear=0.4, half_width=0.28)
++MOUNT = make_transform((0.21, 0.0, 0.17), quat_from_rpy(0.01, -0.02, 0.3))
++
++
++@pytest.mark.parametrize('big_endian', [False, True])
++def test_livox_parse_same_as_original(big_endian):
++    for xyz in lidar_clouds():
++        tags = np.arange(len(xyz)) % 256
++        scan = parse_custom_msg(pack(xyz, tags=tags, big_endian=big_endian))
++        f32 = xyz.astype(np.float32)
++        with np.errstate(invalid='ignore'):
++            keep = old_keep(f32)
++        assert scan.xyz.dtype == np.float32 and scan.xyz.flags.c_contiguous
++        assert np.array_equal(scan.xyz, f32[keep])
++        assert scan.tags.dtype == np.uint8 and np.array_equal(scan.tags, tags[keep])
++
++
++@pytest.mark.parametrize(('regions', 'min_region'), [(1, 0), (4, 0), (4, 30), (1, 50), (8, 2000)])
++def test_check_blind_keep_same_as_copy(regions, min_region):
++    rng = default_rng(5)
++    for n in (0, 50, 120, 4000, 20000):
++        xyz = rng.uniform(-5.0, 5.0, (n, 3))
++        keep = rng.random(n) > 0.3
++        for min_points in (0, 100, 3000):
++            new = check_blind(xyz, min_points, regions, min_region, keep)
++            assert new == old_check_blind(xyz, min_points, regions, min_region, keep)
++            assert check_blind(xyz, min_points, regions, min_region) == check_blind(
++                xyz, min_points, regions, min_region, np.ones(n, dtype=bool)
++            )
++
++
++@pytest.mark.parametrize('tilted', [False, True])
++@pytest.mark.parametrize('margin', [0.0, 0.05])
++def test_obstacle_points_same_as_original(tilted, margin):
++    tilt = make_transform(quat=quat_from_rpy(0.02, -0.03, 0.0))[:3, :3] if tilted else None
++    config = FilterConfig(self_margin=margin, height_min=0.12, height_max=1.55)
++    for xyz in lidar_clouds(4):
++        base = transform_points(MOUNT, np.nan_to_num(xyz, posinf=1e3, neginf=-1e3))
++        new = obstacle_points(base, FOOTPRINT, 0.35, config, tilt)
++        old = old_obstacle_points(base, FOOTPRINT, 0.35, config, tilt)
++        for a, b in ((new.xy, old.xy), (new.height, old.height)):
++            assert a.dtype == b.dtype and a.shape == b.shape and np.array_equal(a, b)
++        # the pipeline gives all the points: those on the robot are dropped inside
++        off = ~self_mask(base, FOOTPRINT, margin)
++        again = obstacle_points(base[off], FOOTPRINT, 0.35, config, tilt)
++        assert np.array_equal(again.xy, new.xy) and np.array_equal(again.height, new.height)
++
++
++@pytest.mark.parametrize(
++    ('cell', 'radius'), [(0.05, 0.15), (0.05, 0.0), (0.05, 0.04), (0.1, 0.35)]
++)
++def test_grown_same_as_original(cell, radius):
++    rng = default_rng(9)
++    grid = CellGrid(cell, 4.15)
++    for xy in (
++        np.empty((0, 2)),
++        np.array([[0.0, 0.0]]),
++        np.array([[-grid.half, -grid.half], [grid.half - 1e-9, grid.half - 1e-9]]),  # corners
++        rng.uniform(-5.0, 5.0, (40, 2)),  # some off the grid
++        rng.uniform(-3.0, 3.0, (3000, 2)),
++        np.round(rng.normal(0.0, 1.5, (500, 2)), 2),  # on cell edges
++    ):
++        new, old = grid.grown(xy, radius), old_grown(grid, xy, radius)
++        assert new.dtype == old.dtype == bool and new.shape == old.shape == (grid.size,) * 2
++        assert np.array_equal(new, old)
++
++
++def test_fit_floor_same_as_original():
++    rng = default_rng(13)
++    mount = l1w_mount(18.3, -1.85)
++    scenes = [
++        render(mount, noise=0.0075),
++        render(mount, boxes=[(1.0, 1.4, -0.3, 0.2, 0.3)], noise=0.0075, seed=1),
++        render(l1w_mount(22.0, 3.0), noise=0.0075, seed=2),  # the mount off its TF
++        render(mount, floor=False, boxes=[(0.8, 2.0, -1.0, 1.0, 0.5)]),  # no floor
++    ]
++    for points in scenes:
++        base = transform_points(mount, points)
++        xy, height = base[:, :2], base[:, 2] + 0.35
++        for lift in (0.0, 0.03, 0.2):
++            for limits in ((math.radians(10.0), 0.1), (math.radians(1.0), 0.01)):
++                new = fit_floor(xy, height + lift, *limits)
++                assert new == old_fit_floor(xy, height + lift, *limits)
++    line = np.column_stack((rng.uniform(0.5, 2.0, 500), np.zeros(500)))  # no plane
++    few = rng.uniform(0.5, 2.0, (50, 2))
++    for xy in (line, few):
++        flat = np.zeros(len(xy))
++        assert fit_floor(xy, flat, 1.0, 1.0) == old_fit_floor(xy, flat, 1.0, 1.0)
++
++
++def test_view_within_float_noise_of_original():
++    rng = default_rng(17)
++    for i in range(300):
++        n = int(rng.integers(1, 3000))
++        middle, span = rng.uniform(-math.pi, math.pi), rng.uniform(0.0, 3.0)
++        angle, dist = middle + rng.uniform(-span, span, n), rng.uniform(0.0, 4.0, n)
++        origin = rng.uniform(-1.0, 1.0, 2)
++        xy = np.column_stack((dist * np.cos(angle), dist * np.sin(angle))) + origin
++        if i % 5 == 0:
++            xy[0] = origin  # on the origin: azimuth 0, as atan2(0, 0)
++        view = View.of(xy, origin)
++        old = old_view(xy, origin)
++        new = (view.heading, view.low, view.high, view.near, view.far)
++        assert np.allclose(new, old, rtol=0.0, atol=1e-12)
++        probe = rng.uniform(-5.0, 5.0, (200, 2))
++        edges = View(origin[0], origin[1], *old)
++        assert np.array_equal(view.contains(probe), edges.contains(probe))
++
++
++def test_depth_view_computed_on_first_use():
++    config = PerceptionConfig(
++        depth=DepthConfig(enabled=True), filter=FilterConfig(level_source='none')
++    )
++    mount = l1w_mount(18.3, -1.85)
++    out = DepthFilter(config, RobotProfile(base_height=0.35)).process(render(mount), mount, None)
++    assert 'view' not in vars(out)  # not computed with the cloud
++    xy, origin = out.seen
++    assert out.view == View.of(xy, origin) and out.view is out.view
++
++
++def test_sector_scan_ranges_same_as_from_a_list():
++    layout = SectorLayout.circle(144, 0.1, 4.0)
++    rng = default_rng(21)
++    ranges = rng.uniform(0.0, 4.0, 144)
++    ranges[::9] = 0.0  # BLOCKED
++    ranges[1::11] = np.nan
++    ranges[2::13] = np.inf
++    ranges[3::7] = 4.0
++    for values in (ranges, ranges.astype(np.float32), ranges.tolist()):
++        msg = sector_scan(Header(frame_id='base_link'), layout, values)
++        old = np.asarray(values, dtype=np.float32).tolist()
++        assert msg.ranges.typecode == 'f' and len(msg.ranges) == 144
++        assert msg.ranges.tobytes() == np.asarray(old, dtype=np.float32).tobytes()
++
++
++def test_noise_tags_must_match_the_points():
++    config = PerceptionConfig(filter=FilterConfig(level_source='none'))
++    pipeline = SectorPipeline(config, RobotProfile(base_height=0.35))
++    xyz = default_rng(2).uniform(-3.0, 3.0, (500, 3))
++    for count in (499, 501):  # as xyz[~noise] did: never a silently shortened cloud
++        with pytest.raises(IndexError):
++            pipeline.process(Frame(xyz, MOUNT, 0.0, tags=np.zeros(count, np.uint8)))
++    assert not pipeline.process(
++        Frame(xyz, MOUNT, 0.0, tags=np.zeros(500, np.uint8))
++    ).blocked_reason
+--- a/test/unit/test_pipeline.py
++++ b/test/unit/test_pipeline.py
+@@ -143,7 +143,7 @@
+ def camera(xy, height=0.15, view=AHEAD) -> DepthCloud:
+     """A depth cloud with obstacle points at xy (level base frame)."""
+     xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+-    return DepthCloud(Obstacles(xy, np.full(len(xy), height)), points=1000, view=view)
++    return DepthCloud(Obstacles(xy, np.full(len(xy), height)), points=1000, seen=view)
+ 
+ 
+ def test_depth_obstacles_join_both_scans():
