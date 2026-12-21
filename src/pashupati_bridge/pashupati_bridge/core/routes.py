@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from dharma_utils.io import PathError, expand, resolve_inside
+from pashupati_bridge.core.commands import SITE_NAME
 
 MAX_ROUTES = 50
 
@@ -22,6 +23,35 @@ def list_routes(sites_dir: str) -> list[str]:
                 except OSError:  # deleted while listing
                     continue
     return [path for _, path in sorted(found, reverse=True)[:MAX_ROUTES]]
+
+
+def list_sites(sites_dir: str, active: str) -> list[dict]:
+    """Return every site under sites_dir: {site, active, map, mapped (epoch s), routes, dock}."""
+    root = os.path.realpath(expand(sites_dir))
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    sites = []
+    for name in names:
+        directory = os.path.join(root, name)
+        if not SITE_NAME.match(name) or not os.path.isdir(directory):
+            continue
+        map_yaml = os.path.join(directory, 'map.yaml')
+        try:
+            mapped = int(os.path.getmtime(map_yaml))
+        except OSError:
+            mapped = 0
+        try:
+            routes = sum(f.endswith('.csv') for f in os.listdir(os.path.join(directory, 'routes')))
+        except OSError:
+            routes = 0
+        dock = os.path.isfile(os.path.join(directory, 'tags.json'))  # its anchor tags
+        sites.append(
+            {'site': name, 'active': name == active, 'map': mapped > 0, 'mapped': mapped,
+             'routes': routes, 'dock': dock}
+        )  # fmt: skip
+    return sites
 
 
 def route_path(sites_dir: str, file) -> str:

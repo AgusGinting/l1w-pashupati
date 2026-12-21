@@ -24,8 +24,7 @@ TRIGGERS = {
     'dock_start': 'docking/dock',  # the app's names for dock and undock
     'dock_stop': 'docking/undock',
     'trip_reset': 'odometry/trip_reset',
-    'map_save': 'mapping/save',
-    'map_stop': 'mapping/stop',
+    'mapping_save': 'mapping/save',
 }
 SITE_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')  # as site_manager_node takes them
 DOCKING = 'docking'  # namespace of the docking services in TRIGGERS (TeleopConfig.docking_ns)
@@ -33,7 +32,7 @@ DOCKING = 'docking'  # namespace of the docking services in TRIGGERS (TeleopConf
 DOCK_BUSY = ('going', 'aligning', 'program', 'docked', 'undocking')
 REFUSED_WHILE_DOCKED = ('nav_start', 'nav_resume', 'stand_up')
 # answered by the gateway itself, without a service
-LOCAL = ('get_route', 'inspection_categories', 'inspection_models', 'list_routes')
+LOCAL = ('get_route', 'inspection_categories', 'inspection_models', 'list_routes', 'list_sites')
 # commands that latch the software e-stop at once, before any service answers
 ESTOP_COMMANDS = ('estop', 'emergency_stop')
 MODES = ('auto', 'remote')
@@ -73,8 +72,16 @@ def mode_of(args: dict) -> str:
     return mode
 
 
-def map_start_fields(args: dict, active_site: str) -> dict:
-    """Return StartMapping fields of a map_start: the given or else the active site, reset."""
+def mapping_stop_saves(args: dict) -> bool:
+    """Return whether a mapping_stop saves the map first (save, default true)."""
+    save = args.get('save', True)
+    if not isinstance(save, bool):
+        raise ValueError('save must be true or false')
+    return save
+
+
+def mapping_start_fields(args: dict, active_site: str) -> dict:
+    """Return StartMapping fields of a mapping_start: the given or else the active site, reset."""
     site = args.get('site') or active_site
     if not isinstance(site, str) or not SITE_NAME.match(site):
         raise ValueError(f'site {str(site)[:48]!r}: no active site, or not 1-48 of a-z 0-9 _ -')

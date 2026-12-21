@@ -33,6 +33,16 @@ def docking_summary(name: str, message: str, charging: bool) -> dict:
     }
 
 
+def mapping_summary(site: str, scans: int, rejected: int, area: float) -> dict:
+    """Return state.mapping of a running mapping session (area in m^2)."""
+    return {
+        'site': text(site, 48),
+        'scans': int(scans),
+        'rejected': int(rejected),
+        'area': round(float(area), 1),
+    }
+
+
 def text(value, limit: int) -> str:
     """Return value as text of at most limit characters."""
     return str(value if value is not None else '')[:limit]

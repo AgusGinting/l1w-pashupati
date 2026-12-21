@@ -1,8 +1,7 @@
 """teleop_udp_node: the handheld's UDP gateway (PROTOCOL.md), no ROS on the handheld."""
 
-# The stick goes to the control mux as an operator source (control/remote/<source>/
-# cmd_vel), so the mux decides what reaches the robot. Commands call the services of
-# the stack, telemetry comes from its typed status topics.
+# The stick goes to the control mux as an operator source (control/remote/<source>/cmd_vel), so
+# the mux decides; commands call the stack's services, telemetry comes from its status topics.
 
 from __future__ import annotations
 
@@ -17,7 +16,7 @@ from dharma_utils.ros import COMMAND, EVENTS, LATCHED, DharmaNode, run
 from pashupati_bridge.core import commands, protocol
 from pashupati_bridge.core.config import TeleopConfig
 from pashupati_bridge.core.internet import monitor_status
-from pashupati_bridge.core.routes import list_routes
+from pashupati_bridge.core.routes import list_routes, list_sites
 from pashupati_bridge.core.session import Session
 from pashupati_bridge.utils.clients import CommandClients, PatrolSpeed
 from pashupati_bridge.utils.link import UdpLink
@@ -205,6 +204,8 @@ class TeleopUdpNode(DharmaNode):
         """Answer the commands the gateway knows itself."""
         if name == 'list_routes':
             self.ack(key, True, '', list_routes(self.config.sites_dir))
+        elif name == 'list_sites':
+            self.ack(key, True, '', list_sites(self.config.sites_dir, self.telemetry.state['site']))
         elif name == 'get_route':
             self.send_route()
             self.ack(key, True, f'{len(self.telemetry.route)} points')

@@ -4,6 +4,7 @@ from pashupati_bridge.core.summaries import (
     docking_summary,
     handheld_health,
     inspection_summary,
+    mapping_summary,
     mission_text,
     people_summary,
     trip_summary,
@@ -61,3 +62,9 @@ def test_trip_for_the_handheld():
     assert out == {'m': 1234.6, 's': 3726, 'v': 0.43, 'avg': 0.38, 'max': 0.91,
                    'since': 1_794_550_001}  # fmt: skip
     assert trip_summary(float('nan'), -1.0, float('inf'), 0.0, 0.0, 0.0)['m'] == 0.0
+
+
+def test_mapping_summary_for_the_mapping_bar():
+    assert mapping_summary('mall_lippo', 551, 1, 833.849) == {
+        'site': 'mall_lippo', 'scans': 551, 'rejected': 1, 'area': 833.8
+    }

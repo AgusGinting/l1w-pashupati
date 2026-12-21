@@ -17,7 +17,9 @@ from dharma_interfaces.msg import (
     DockingStatus,
     HealthStatus,
     LocalizationStatus,
+    MappingStatus,
     NavigationStatus,
+    SiteStatus,
     TripStatus,
     WaypointPath,
 )
@@ -28,6 +30,7 @@ from pashupati_bridge.core.summaries import (
     docking_summary,
     handheld_health,
     inspection_summary,
+    mapping_summary,
     mission_text,
     people_summary,
     trip_summary,
@@ -64,6 +67,8 @@ class Telemetry:
             'field': None,
             'trip': None,
             'docking': None,  # {state, message, charging} once docking status was heard
+            'site': '',  # the active site
+            'mapping': None,  # {site, scans, rejected, area} while mapping
         }
         self.route: list = []
         self.findings: list = []
@@ -80,6 +85,8 @@ class Telemetry:
         sub(String, 'perception/people_status', lambda m: self.on_detector('people', m), LATCHED)
         sub(WaypointPath, 'navigation/waypoints', self.on_waypoints, LATCHED)
         sub(TripStatus, 'odometry/trip', self.on_trip, LATCHED)
+        sub(SiteStatus, 'site/status', self.on_site, LATCHED)
+        sub(MappingStatus, 'mapping/status', self.on_mapping, LATCHED)
         docking_status = commands.docking_service('docking/status', config.docking_ns)
         sub(DockingStatus, docking_status, self.on_docking, LATCHED)
         sub(BatteryState, 'battery', self.on_battery, 10)
@@ -90,6 +97,18 @@ class Telemetry:
         """Mode, e-stop and protective field of the control mux."""
         self.state.update(
             mode=status.mode_name(msg), estop=bool(msg.estop), field=status.field_name(msg)
+        )
+
+    def on_site(self, msg: SiteStatus):
+        """The active site."""
+        self.state['site'] = msg.site
+
+    def on_mapping(self, msg: MappingStatus):
+        """A mapping session while it runs, None otherwise (the handheld's mapping bar)."""
+        self.state['mapping'] = (
+            mapping_summary(msg.site, msg.scans, msg.rejected, msg.known_area_m2)
+            if msg.active
+            else None
         )
 
     def on_nav(self, msg: NavigationStatus):

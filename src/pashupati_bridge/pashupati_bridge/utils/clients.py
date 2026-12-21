@@ -7,6 +7,7 @@ import time
 from pashupati_utils.utils.params import set_parameters_request
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters, SetParameters
+from rclpy.task import Future
 from std_srvs.srv import Trigger
 
 from dharma_interfaces.msg import SiteStatus
@@ -44,10 +45,12 @@ class CommandClients:
         )
         self.site = ''  # the active site (site/status), mapped by map_start
         node.create_subscription(SiteStatus, 'site/status', self.on_site, LATCHED)
-        self.table['map_start'] = (
+        self.table['mapping_start'] = (
             node.create_client(StartMapping, 'mapping/start'),
-            lambda a: StartMapping.Request(**commands.map_start_fields(a, self.site)),
+            lambda a: StartMapping.Request(**commands.mapping_start_fields(a, self.site)),
         )
+        save, stop = (node.create_client(Trigger, f'mapping/{n}') for n in ('save', 'stop'))
+        self.table['mapping_stop'] = (SaveThenStop(save, stop), commands.mapping_stop_saves)
         self.add_params('inspection_set', config.inspection_node, commands.inspection_parameters)
         self.add_params('people_set', config.people_node, commands.people_parameters)
         self.add_params('nav_speed', config.navigation_node, self.speed_parameters)
@@ -80,6 +83,43 @@ class CommandClients:
     def names(self) -> list[str]:
         """Every command the welcome lists."""
         return sorted([*self.table, *commands.LOCAL])
+
+
+class SaveThenStop:
+    """A client for mapping_stop: mapping/save first when asked, mapping/stop once it saved."""
+
+    def __init__(self, save, stop):
+        self.save, self.stop = save, stop
+        self.srv_name = stop.srv_name
+
+    def service_is_ready(self) -> bool:
+        """Both services are up."""
+        return self.save.service_is_ready() and self.stop.service_is_ready()
+
+    def call_async(self, save: bool) -> Future:
+        """Call save (if save) then stop; the future gets the failed save or the stop's answer."""
+        result = Future()
+
+        def stopped(future):
+            try:
+                result.set_result(future.result())
+            except Exception as error:  # the server raised: the caller reports it
+                result.set_exception(error)
+
+        def saved(future):
+            try:
+                answer = future.result()
+            except Exception as error:
+                result.set_exception(error)
+                return
+            if not answer.success:  # not saved: keep mapping, nothing is lost
+                result.set_result(answer)
+                return
+            self.stop.call_async(Trigger.Request()).add_done_callback(stopped)
+
+        first = self.save if save else self.stop
+        first.call_async(Trigger.Request()).add_done_callback(saved if save else stopped)
+        return result
 
 
 def speed_of(response) -> float | None:
