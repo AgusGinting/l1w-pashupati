@@ -16,6 +16,7 @@ git clone --recurse-submodules https://github.com/AgusGinting/l1w-pashupati.git 
 cd ~/dev/Pashupati
 sudo install -D -m 640 -o root -g "$(id -gn)" deploy/l1w/pashupati.env /etc/pashupati/pashupati.env
 sudo install -D -m 640 -o root -g "$(id -gn)" deploy/l1w/site.yaml /etc/pashupati/site.yaml
+sudo install -D -m 644 deploy/l1w/fastdds.xml /etc/pashupati/fastdds.xml
 sudoedit /etc/pashupati/pashupati.env   # CAMERA_URL user and password, CC_TOKEN
 sudoedit /etc/pashupati/site.yaml       # teleop_udp_node token, the same as in the handheld
 scripts/setup.sh install                # Dharma, SDKs, apt, build
@@ -35,6 +36,10 @@ sudo systemctl start pashupati
 
 - The camera stream on the motion computer asks for a login on every protocol (RTSP, WebRTC, HLS).
 - `rtsp_camera.max_fps: 20` gives about 15 fps: the node drops frames that arrive early.
+- `fastdds.xml` (`FASTRTPS_DEFAULT_PROFILES_FILE`) gives Fast DDS a 32 MB shared-memory segment.
+  With the default 512 KB a 1280x720 image (2.7 MB) is overwritten before the readers have it:
+  `/front_camera/image_raw` arrived at 0-1 Hz of 5 and the tag detector got no image at all.
+  The publishers need it (rtsp_camera, apriltag_throttle); readers without it get every frame.
 - `video_stream_node.max_width: 640`: the handheld's WebRTC video at 640x360, 800 kbps.
 - `PEOPLE` and `INSPECTION` are off until `scripts/setup.sh install people_model ollama`.
 - The user `robot` needs numpy 1.x (`pip3 install --user numpy==1.21.6`): the system's numpy 2.2.6
