@@ -197,12 +197,19 @@ def test_go_home_hands_over_to_docking_when_close_without_goal_reached():
     assert 'dock' in dog.calls and dog.phases[-1] == 'docked'
     assert time.monotonic() - t0 < 4.0                     # did not wait for the nav timeout
 
-def test_perception_on_while_walking_home():
-    from l1w_arc_dock.dock_support_node import DockSupportNode
+def test_perception_on_only_for_the_last_metres_home():
+    from l1w_arc_dock.dock_support_node import DockSupportNode as N
     pub = NS(published=[], publish=lambda m: pub.published.append(m.data))
     node = NS(lock=threading.Lock(), dock_state=0, perception_states={1, 2, 3}, home_pub=pub,
+              nav_left=12.0, home_perception_range=3.0,
               get_logger=lambda: NS(info=lambda *_: None, error=lambda *_: None))
-    DockSupportNode.home_phase(node, 'navigating', 'planner')
-    assert node.want_perception and '"navigating"' in pub.published[-1]
-    DockSupportNode.home_phase(node, 'failed', 'x')
+    node.update_perception = lambda: N.update_perception(node)
+    N.home_phase(node, 'navigating', 'planner')
+    assert not node.want_perception and '"navigating"' in pub.published[-1]   # still far
+    N.on_nav(node, NS(state=2, message='', remaining=2.5))
+    assert node.want_perception                                            # within 3 m
+    N.home_phase(node, 'failed', 'x')
     assert not node.want_perception
+    node.dock_state = 2                                                    # docking: always on
+    N.on_nav(node, NS(state=0, message='', remaining=50.0))
+    assert node.want_perception

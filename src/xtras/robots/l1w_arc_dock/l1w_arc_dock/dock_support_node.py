@@ -191,6 +191,7 @@ class DockSupportNode(Node):
         # dock in reach: start docking without waiting for GOAL_REACHED (08:38/08:49 the follower
         # crept within 5 cm but kept replanning, protective field stop on the dock, until timeout)
         self.home_handoff = float(p('home_handoff', 0.4).value)
+        self.home_perception_range = float(p('home_perception_range', 3.0).value)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.home_pub = self.create_publisher(String, f'{robot_ns}/home_state', LATCHED)
@@ -235,8 +236,7 @@ class DockSupportNode(Node):
     def on_docking(self, msg):
         with self.lock:
             prev, self.dock_state = self.dock_state, int(msg.state)
-            self.want_perception = (self.dock_state in self.perception_states
-                                    or getattr(self, 'home_now', '') == 'navigating')
+            self.update_perception()
         # Flip REMOTE -> SDK once early in the approach, so the sit at the dock is immediate
         # (standing 13-15 s at the dock for the flip + stillness let the robot creep ~5 cm).
         if (self.dock_state in (S.SEARCHING, S.CENTERING) and prev != self.dock_state
@@ -477,16 +477,25 @@ class DockSupportNode(Node):
 
     # ---------------------------------------------------------------- go home
     def on_nav(self, msg):
-        self.nav_state, self.nav_msg, self.nav_left = int(msg.state), msg.message, msg.remaining
-        self.nav_t = time.monotonic()
+        with self.lock:
+            self.nav_state, self.nav_msg, self.nav_left = int(msg.state), msg.message, msg.remaining
+            self.nav_t = time.monotonic()
+            self.update_perception()
+
+    def update_perception(self):
+        """Docking states, or the last metres home (caller holds self.lock).
+
+        Walking home, the dock tag TF turns the lidar dock mask (and tag localization) on, so the
+        dock base does not stop the robot in the protective field (09:15 go_home); only within
+        home_perception_range since the vendor apriltag costs 30-67 % of a core."""
+        home = (getattr(self, 'home_now', '') == 'navigating'
+                and self.nav_left <= self.home_perception_range)
+        self.want_perception = self.dock_state in self.perception_states or home
 
     def home_phase(self, phase, message):
         with self.lock:
-            # walking home: the dock tag TF keeps the lidar dock mask (and tag localization) on,
-            # so the dock base does not stop the robot in the protective field (09:15 go_home)
             self.home_now = phase
-            self.want_perception = (self.dock_state in self.perception_states
-                                    or phase == 'navigating')
+            self.update_perception()
         self.home_pub.publish(String(data=json.dumps({'phase': phase, 'message': message})))
         text = f'go_home: {phase} {message}'.rstrip()
         if phase == 'failed':          # one call site per severity (rclpy refuses a change)
