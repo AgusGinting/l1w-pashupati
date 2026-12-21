@@ -48,6 +48,10 @@ lidar_sector_node:
       enabled: true # the camera's low obstacles join both scans; false: the LiDAR alone
       topic: /camera/camera/depth/color/points # PointCloud2 of realsense2_camera
       memory_sec: 6.0 # s, a low box beside the robot (out of the camera's view) is kept
+      # The gait pitches the body in a turn: a fit refused at 5 deg / 5 cm left the nominal
+      # floor, and the floor 0.6-0.9 m ahead stopped the robot ("fit tilted 5.6 deg")
+      floor_max_tilt_deg: 10.0
+      floor_max_offset: 0.10 # m
 
 localization_node:
   ros__parameters:
