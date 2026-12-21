@@ -192,6 +192,8 @@ class DockSupportNode(Node):
         # crept within 5 cm but kept replanning, protective field stop on the dock, until timeout)
         self.home_handoff = float(p('home_handoff', 0.4).value)
         self.home_perception_range = float(p('home_perception_range', 3.0).value)
+        # 09:48:19 planner 'ARRIVED', follower INACTIVE (no GOAL_REACHED seen): arrived if close
+        self.home_arrive = float(p('home_arrive_radius', 0.6).value)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.home_pub = self.create_publisher(String, f'{robot_ns}/home_state', LATCHED)
@@ -538,6 +540,12 @@ class DockSupportNode(Node):
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         return t.translation.x, t.translation.y, yaw
 
+    def near_predock(self):
+        """The robot stands within home_arrive_radius of the pre-dock pose (map)."""
+        pose = self.map_pose()
+        return pose is not None and math.hypot(pose[0] - self.predock[0],
+                                               pose[1] - self.predock[1]) <= self.home_arrive
+
     def home_drive(self):
         """Start navigation to the pre-dock pose: planner first, a straight path without a map."""
         x, y, yaw = self.predock
@@ -570,6 +578,8 @@ class DockSupportNode(Node):
         return f'{what} lebih dari {timeout:.0f} dtk'
 
     def home_run(self):
+        with self.lock:
+            self.nav_left = float('inf')   # forget the last run's remaining until a fresh status
         self.home_phase('navigating', 'ke depan dock')
         t0, before, seen = time.monotonic(), self.nav_state, [False]
         ok, how = self.home_drive()
@@ -595,6 +605,8 @@ class DockSupportNode(Node):
         def nav_done():
             if nav_now(nav.GOAL_REACHED):
                 return True
+            if seen[0] and nav_now(nav.INACTIVE) and self.near_predock():
+                return True   # the planner ends its goal (ARRIVED) and the follower goes INACTIVE
             moving = (nav.JOINING, nav.FOLLOWING, nav.APPROACHING, nav.PAUSED, nav.BLOCKED)
             return (seen[0] and self.nav_t > t0 and self.nav_state in moving
                     and self.nav_left <= self.home_handoff)

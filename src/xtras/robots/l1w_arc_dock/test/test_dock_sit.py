@@ -128,12 +128,14 @@ class HomeDog:
         self.nav_stop_cli, self.plan_cancel_cli = 'stop', 'pcancel'
         self.dock_cli, self.dock_cancel_cli = 'dock', 'dcancel'
         self.predock, self.home_nav_timeout, self.home_dock_timeout = [-0.55, 0.0, 0.0], 5.0, 5.0
-        self.home_cancel = threading.Event()
+        self.home_cancel, self.lock = threading.Event(), threading.Lock()
         self.nav_state, self.nav_msg, self.nav_t = 8, '', time.monotonic()   # stale: last run
         self.nav_left, self.home_handoff = 2.0, 0.4          # far from the pre-dock pose
         self.dock_state, self.calls, self.phases = 0, [], []
         self.planner_ok, self.nav_end, self.dock_end = planner_ok, nav_end, dock_end
         self.map_pose = lambda: (2.0, 1.0, 0.5)
+        self.home_arrive = 0.6
+        self.near_predock = lambda: self.N.near_predock(self)
         self.home_drive = lambda: self.N.home_drive(self)
         self.home_wait = lambda *a: self.N.home_wait(self, *a)
         self.home_phase = lambda phase, msg: self.phases.append(phase)
@@ -213,3 +215,23 @@ def test_perception_on_only_for_the_last_metres_home():
     node.dock_state = 2                                                    # docking: always on
     N.on_nav(node, NS(state=0, message='', remaining=50.0))
     assert node.want_perception
+
+def test_go_home_forgets_the_last_remaining():
+    dog = HomeDog(nav_end=9)
+    dog.nav_left = 0.0                                     # INACTIVE follower from before
+    seen = []
+    dog.home_phase = lambda phase, msg: seen.append((phase, dog.nav_left))
+    dog.N.home_run(dog)
+    assert seen[0] == ('navigating', float('inf'))
+
+def test_go_home_inactive_at_the_pre_dock_pose_docks():
+    dog = HomeDog(nav_end=0)                               # planner ARRIVED, follower INACTIVE
+    dog.map_pose = lambda: (-0.50, 0.05, 0.0)              # 7 cm from the pre-dock pose
+    dog.N.home_run(dog)
+    assert 'dock' in dog.calls and dog.phases[-1] == 'docked'
+
+
+def test_go_home_inactive_far_away_fails():
+    dog = HomeDog(nav_end=0)                               # stopped from outside, 2.6 m away
+    dog.N.home_run(dog)
+    assert 'dock' not in dog.calls and dog.phases[-1] == 'failed'
