@@ -41,10 +41,9 @@ ros2 param set /anomaly_detector_node category_descriptions "['bag: a bag or sui
 ros2 service call /anomaly_detector_node/check_now std_srvs/srv/Trigger
 ```
 
-**Interval queue.** With `interval_sec` above 0 a frame is taken every `interval_sec` seconds,
-also while the model is busy, and waits in a first-in-first-out queue (`queue_dir`, kept across
-restarts, at most `queue_max`). A frame that looks like the last queued one (`queue_min_change`)
-is skipped. Findings from the queue carry the time they were taken.
+**Interval pace.** With `interval_sec` above 0 the newest frame is inspected every `interval_sec`
+seconds. There is no queue: a frame the model had no time for is replaced by a newer one. A frame
+that looks like the last inspected one (`queue_min_change`) is skipped.
 
 **Memory.** Ollama's runner keeps earlier prompts in RAM, up to 8 GiB per model, useless when
 every prompt has a new image: `scripts/setup.sh install ollama` turns that cache off.
@@ -73,7 +72,7 @@ the floor (`robot.base_height` below `base_link`) in the map frame while the rob
 | `core/ollama.py`                                                         | the Ollama HTTP API: load, unload, ask, models                        |
 | `core/engine.py`                                                         | the loaded model, what an answer means (report, cooldown), the status |
 | `core/loop.py`                                                           | the worker: back to back, interval queue, off frees the model         |
-| `core/frame_queue.py`                                                    | the interval queue on disk                                            |
+| `core/frame_change.py`                                                   | how much the picture changed (interval pace skips still scenes)       |
 | `core/choice.py`                                                         | live choices kept across restarts                                     |
 | `core/images.py`                                                         | ROS image bytes to BGR, JPEG                                          |
 | `core/person_detector.py`, `core/person_projection.py`, `core/people.py` | YOLO pre / post-processing, the floor projection, the people status   |

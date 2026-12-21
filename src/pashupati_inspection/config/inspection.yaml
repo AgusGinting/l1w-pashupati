@@ -12,8 +12,7 @@ anomaly_detector_node:
     # fallen_person have built-in texts
     category_descriptions: [""]
     keep_alive: "-1" # keep the model loaded while the node runs ("-1"), or e.g. "30m"
-    interval_sec: 0.0 # 0 back to back, > 0 every N s through the queue, < 0 stop points only
-    queue_dir: ~/.pashupati/inspection_queue # interval frames kept across restarts
+    interval_sec: 0.0 # 0 back to back, > 0 the newest frame every N s (no queue), < 0 stop points only
 
 person_detector_node:
   ros__parameters:

@@ -402,15 +402,14 @@ a few seconds while the model loads.
 | Interval | one image every few seconds (slider: 0.1 s to 5 min) | a lighter load on the robot |
 | Stop points | only at the stop points of the route | inspecting chosen places only |
 
-In **Interval** pace the robot takes an image at every interval, even while the AI is still
-busy with an earlier one. The images wait in a queue and the AI works through them in the
-order they were taken. The main screen shows *3 frames queued* while images are waiting. Each
-finding is reported with the time and place where its image was taken.
+In **Interval** pace the AI looks at the newest camera image at every interval. Images never
+wait in a queue: when the AI is still busy, the image is skipped and the next interval brings a
+newer one. Each finding is reported with the time and place where its image was taken.
 
 !!! tip
-    One inspection takes the AI about 1 to 2 seconds (shown on the page). With a shorter
-    interval the queue fills up and the oldest images are dropped. When the robot stands still,
-    identical images are not queued twice.
+    One inspection takes the AI about 4 seconds on the L1W (shown on the page). A shorter
+    interval only skips images. When the robot stands still, identical images are not inspected
+    twice.
 
 ## AI model
 
@@ -467,7 +466,6 @@ Inspection page:
 | AI result | *Clear · 2 s ago* (green) | the floor was clean in the last image |
 | | *Trash · 12 s ago* (red) | a finding that was reported to NETRA |
 | | *Stain · 5 s ago* (yellow) | a finding that is only shown |
-| Queue | *3 frames queued* | images waiting for the AI (interval pace) |
 | People | *2 people* | people in the camera view now |
 | Load | *CPU 31 % GPU 44 %*, *RAM 7.2/15.3 GB 56 °C* | the robot computer's load; red near the limit |
 | Internet | *Internet 38 ms* | the robot's own internet (its modem) answers; *offline* in red: no internet, findings wait on the robot |

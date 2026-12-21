@@ -544,10 +544,8 @@ gets back one finding type or _none_.
 | Parameter           | Default                         | What it does · when to change                                                        |
 | ------------------- | ------------------------------- | ------------------------------------------------------------------------------------ |
 | `enabled`           | true                            | live; off also unloads the model from memory and answers the stop-point hook at once |
-| `interval_sec`      | 0                               | live: 0 continuous, > 0 one image every N s, < 0 only at stop points                 |
-| `queue_max`         | 50                              | interval pace: images waiting for the model; when full, the oldest is dropped        |
-| `queue_min_change`  | 12                              | grey levels the picture must change to be queued again; 0 = every image              |
-| `queue_dir`         | `~/.pashupati/inspection_queue` | waiting images survive a restart; "" = memory only                                   |
+| `interval_sec`      | 0                               | live: 0 continuous, > 0 the newest image every N s (no queue), < 0 only at stop points |
+| `queue_min_change`  | 12                              | grey levels the picture must change to be inspected again; 0 = every image           |
 | `cooldown_sec`      | 60                              | s; continuous and interval pace do not report the same type again within this time   |
 | `max_image_age_sec` | 2.0                             | s; older camera images are not inspected                                             |
 | `max_image_width`   | 640                             | px; images are shrunk first                                                          |

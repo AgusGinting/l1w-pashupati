@@ -69,6 +69,9 @@ versions follow [SemVer](https://semver.org).
 
 ### Changed
 
+- Inspection at interval pace looks at the newest camera frame only: no queue any more. A frame
+  the model had no time for is replaced by a newer one instead of waiting (`queue_dir` and
+  `queue_max` are gone; `queue` and `queue_max` stay in the status, always 0).
 - The console takes taps: one line per part in `pmonitor`, a tap for the details, buttons
   instead of key hints; menuconfig selects a line on the first tap and opens it on the second.
 - `pashupati.repos` pins every Dharma repository at its main of 2026-11-15, with the console

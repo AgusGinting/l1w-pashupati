@@ -7,7 +7,6 @@ from fakes import FakeOllama
 import numpy as np
 from pashupati_inspection.core.config import AnomalyConfig
 from pashupati_inspection.core.engine import STOP_POINT, InspectionEngine
-from pashupati_inspection.core.frame_queue import FrameQueue
 from pashupati_inspection.core.loop import Frame, InspectionLoop
 import pytest
 
@@ -33,7 +32,6 @@ def make(tmp_path, **values):
     camera, verdicts, logs = Camera(), [], []
     loop = InspectionLoop(
         engine,
-        FrameQueue(str(tmp_path / 'queue'), 50),
         lambda: camera.frame,
         lambda v, f, data: verdicts.append((v, f, data)),
         lambda level, message: logs.append((level, message)),
@@ -53,18 +51,18 @@ def test_a_stop_point_inspection_reports_with_the_frame(tmp_path):
     assert frame.sec == 1 and data[:2] == b'\xff\xd8'  # the evidence JPEG
 
 
-def test_interval_frames_queue_first_in_first_out_and_still_scenes_are_skipped(tmp_path):
-    loop, camera, fake, _ = make(tmp_path, interval_sec=1.0)
-    for grey in (40, 120, 200, 200):
+def test_interval_inspects_only_the_newest_frame_and_skips_still_scenes(tmp_path):
+    loop, camera, fake, verdicts = make(tmp_path, interval_sec=1.0)
+    loop.step()  # load
+    for grey in (40, 120, 200, 200):  # the model was busy: no backlog builds up
         camera.show(grey)
         loop.next_capture = 0.0
         loop.capture()
-    assert len(loop.queue) == 3 and loop.unchanged == 1
-    loop.step()  # load
-    while len(loop.queue):
-        loop.step()
-    assert len(fake.asked) == 3
-    assert loop.engine.reports == 1  # trash once, the cooldown holds the others
+    assert loop.unchanged == 1
+    loop.step()
+    loop.step()  # nothing left: waits for the next interval
+    assert len(fake.asked) == 1 and loop.due is None
+    assert verdicts[0][1].image[0, 0, 0] == 200  # the newest picture, not the first
 
 
 def test_switched_off_the_model_is_freed(tmp_path):
@@ -75,10 +73,3 @@ def test_switched_off_the_model_is_freed(tmp_path):
     loop.step()
     assert fake.unloads == ['qwen3-vl:2b-instruct'] and loop.engine.state == 'off'
 
-
-def test_unreadable_queued_frames_are_dropped(tmp_path):
-    loop, _, _, _ = make(tmp_path, interval_sec=1.0)
-    loop.queue.put(b'not a jpeg', {'at': 1.0, 'sec': 0, 'nanosec': 0})
-    loop.step()  # load
-    loop.inspect_queued()
-    assert len(loop.queue) == 0

@@ -16,7 +16,6 @@ from dharma_utils.ros import EVENTS, SENSOR, DharmaNode, run
 from pashupati_inspection.core.choice import CATEGORY_KEYS, read_choice, write_choice
 from pashupati_inspection.core.config import AnomalyConfig
 from pashupati_inspection.core.engine import STOP_POINT, InspectionEngine
-from pashupati_inspection.core.frame_queue import FrameQueue
 from pashupati_inspection.core.images import to_bgr
 from pashupati_inspection.core.loop import Frame, InspectionLoop
 
@@ -42,9 +41,8 @@ class AnomalyDetectorNode(DharmaNode):
         self.frame_lock = threading.Lock()
         self.frame = (0.0, None)  # (receive time, Image)
         self.engine = InspectionEngine(self.config.value)
-        self.queue = FrameQueue(self.config.queue_dir, self.config.queue_max)
         self.loop = InspectionLoop(
-            self.engine, self.queue, self.latest_frame, self.publish_verdict, self.write_log
+            self.engine, self.latest_frame, self.publish_verdict, self.write_log
         )
         self.result_pub = self.create_publisher(String, 'anomaly_detector/result', EVENTS)
         self.evidence_pub = self.create_publisher(
@@ -184,7 +182,7 @@ class AnomalyDetectorNode(DharmaNode):
 
     def status(self) -> dict:
         """Return the status JSON of anomaly_detector/status."""
-        return self.engine.status(self.queue)
+        return self.engine.status()
 
     def publish_status(self):
         """Publish the status (latched): on every change and every STATUS_PERIOD_SEC."""

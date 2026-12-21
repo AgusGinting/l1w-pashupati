@@ -52,17 +52,13 @@ class AnomalyConfig:
         min=-1.0,
         max=3600.0,
         unit='s',
-        doc='0 back to back, > 0 every N s (queued), < 0 only at stop points',
+        doc='0 back to back, > 0 the newest frame every N s (no queue), < 0 only at stop points',
     )
     cooldown_sec: float = param(
         60.0, min=0.0, max=86400.0, unit='s', live=False, doc='a periodic type is reported once'
     )
-    queue_dir: str = param(
-        '~/.pashupati/inspection_queue', live=False, doc='interval queue on disk ("": memory)'
-    )
-    queue_max: int = param(50, min=1, max=10000, live=False, doc='queued frames at most')
     queue_min_change: float = param(
-        12.0, min=0.0, max=255.0, live=False, doc='grey levels a frame must change to queue it'
+        12.0, min=0.0, max=255.0, live=False, doc='grey levels a frame must change to inspect it'
     )
 
     def validate(self) -> list[str]:

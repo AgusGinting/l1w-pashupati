@@ -115,7 +115,7 @@ class InspectionEngine:
     def judge(self, result: dict, source: str, captured_at: float) -> bool:
         """Return whether a result is reported: alarm types, periodic ones once per cooldown."""
         report = result['category'] in set(self.config.alarm_categories)
-        if report and source == PERIODIC:  # cooldown in capture time: queued frames are older
+        if report and source == PERIODIC:  # cooldown in capture time
             last = self.last_report.get(result['category'], -1e18)
             report = captured_at - last > self.config.cooldown_sec
         if report:
@@ -163,7 +163,7 @@ class InspectionEngine:
                 'waited_sec': round(max(now - captured_at, 0.0), 1),
             }
 
-    def status(self, queue=None) -> dict:
+    def status(self) -> dict:
         """Return anomaly_detector/status (shown on the handheld, sent to NETRA)."""
         config = self.config
         hints = parse_descriptions(config.category_descriptions)
@@ -189,8 +189,9 @@ class InspectionEngine:
                 'last': self.last,
                 'inspections': self.inspections,
                 'reports': self.reports,
-                'queue': len(queue) if queue is not None else 0,
-                'queue_max': queue.limit if queue is not None else 0,
-                'queue_dropped': queue.dropped if queue is not None else 0,
+                # no queue any more (newest frame only); kept at 0 for the handheld and NETRA
+                'queue': 0,
+                'queue_max': 0,
+                'queue_dropped': 0,
                 'stamp': time.time(),
             }

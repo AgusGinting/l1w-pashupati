@@ -62,7 +62,6 @@ fleet_uplink_node:
 anomaly_detector_node:
   ros__parameters:
     state_file: "" # the simulator keeps no live choice
-    queue_dir: ""
 
 person_detector_node:
   ros__parameters:

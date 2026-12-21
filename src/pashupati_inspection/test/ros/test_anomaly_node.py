@@ -118,8 +118,6 @@ def detector(ollama, state_file, tmp_path):
             'image_topic:=/test/image',
             '-p',
             f'state_file:={state_file}',
-            '-p',
-            f'queue_dir:={tmp_path / "queue"}',
         ]
     )
     node = AnomalyDetectorNode()
@@ -261,23 +259,25 @@ def test_a_stopped_node_frees_its_model(detector, ollama):
     assert ('qwen3-vl:2b-instruct', 0) in ollama.loads()
 
 
-def test_interval_frames_wait_in_a_queue_first_in_first_out(detector, ollama):
-    """Frames due while the model cannot answer wait, then go in the order they were taken."""
+def test_interval_inspects_the_newest_frame_and_keeps_no_queue(detector, ollama):
+    """A frame the model cannot take is dropped, not queued; the next interval brings a newer one."""
     assert until(lambda: detector.status()['state'] == 'running')
     ollama.fail_images = True
     assert detector.set_parameters([Parameter('interval_sec', value=1.0)])[0].successful
-    for grey in (40, 120, 200, 200):  # the last is the same picture again: not queued
-        detector.on_image(frame(grey))
-        detector.loop.next_capture = 0.0  # due now (no executor spins the timer here)
-        detector.capture()
-    assert detector.status()['queue'] == 3
+    detector.on_image(frame(40))
+    detector.loop.next_capture = 0.0  # due now (no executor spins the timer here)
+    detector.capture()
+    assert until(lambda: detector.status()['state'] == 'error', timeout=15.0)
+    assert detector.loop.due is None  # the failed frame is not kept for later
 
     ollama.fail_images = False
-    assert until(lambda: detector.status()['queue'] == 0, timeout=15.0)
-    assert ollama.answered == pytest.approx([40, 120, 200], abs=3)
+    detector.on_image(frame(200))
+    detector.loop.next_capture = 0.0
+    detector.capture()
+    assert until(lambda: detector.status()['inspections'] == 1, timeout=15.0)
+    assert ollama.answered == pytest.approx([200], abs=3)
     status = detector.status()
-    assert status['inspections'] == 3 and status['reports'] == 1  # trash once: cooldown
-    assert status['last']['waited_sec'] >= 0.0 and status['queue_max'] == 50
+    assert status['queue'] == 0 and status['last']['waited_sec'] >= 0.0
 
 
 def test_own_categories_are_used_shown_and_kept(detector, ollama, state_file):
