@@ -99,6 +99,18 @@ def voxel_downsample(xyz: np.ndarray, voxel: float, max_points: int) -> np.ndarr
     return out
 
 
+def jpeg_scale(jpeg: bytes, min_width: int) -> int:
+    """Return the largest of 1, 2, 4, 8 that keeps the JPEG's width / scale >= min_width."""
+    i, width = 2, 0  # after SOI, walk the marker segments up to the frame header (SOFn)
+    while i + 9 <= len(jpeg) and jpeg[i] == 0xFF:
+        marker = jpeg[i + 1]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            width = int.from_bytes(jpeg[i + 7 : i + 9], 'big')
+            break
+        i += 2 + int.from_bytes(jpeg[i + 2 : i + 4], 'big')
+    return max(s for s in (1, 2, 4, 8) if s == 1 or width // s >= min_width)
+
+
 def tag_quads(tags, width: float, height: float) -> list:
     """Return [[id, x0, y0, ... x3, y3], ...] for the overlay, corners as image fractions."""
     # tags: [(id, [(x, y) * 4 corner pixels]), ...]; fractions fit the video at any size.

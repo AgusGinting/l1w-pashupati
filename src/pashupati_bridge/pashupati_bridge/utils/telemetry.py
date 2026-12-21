@@ -35,6 +35,7 @@ from pashupati_bridge.core.summaries import (
     people_summary,
     trip_summary,
 )
+from pashupati_bridge.utils.polled import Polled, take
 
 DETECTOR_STALE_SEC = 6.0  # anomaly_detector/status and people_status come every 2 s
 ROUTE_POINTS = 600  # the route sent to the handheld, at most
@@ -74,8 +75,14 @@ class Telemetry:
         self.findings: list = []
         self.detectors = {'inspection': (None, 0.0), 'people': (None, 0.0)}
         sub = node.create_subscription
+        polled = Polled()  # latest-value topics at ~20 Hz, taken by current() when read
+        docking_status = commands.docking_service('docking/status', config.docking_ns)
+        self.polled = [
+            sub(NavigationStatus, 'navigation/status', self.on_nav, 10, callback_group=polled),
+            sub(DockingStatus, docking_status, self.on_docking, LATCHED, callback_group=polled),
+            sub(Twist, 'cmd_vel', self.on_cmd_vel, COMMAND, callback_group=polled),
+        ]
         sub(ControlStatus, 'control/status', self.on_control, LATCHED)
-        sub(NavigationStatus, 'navigation/status', self.on_nav, 10)
         sub(LocalizationStatus, 'localization/status', self.on_localization, LATCHED)
         sub(HealthStatus, 'health/status', self.on_health, LATCHED)
         sub(DiagnosticArray, config.health_diagnostics_topic, self.on_findings, 10)
@@ -87,11 +94,14 @@ class Telemetry:
         sub(TripStatus, 'odometry/trip', self.on_trip, LATCHED)
         sub(SiteStatus, 'site/status', self.on_site, LATCHED)
         sub(MappingStatus, 'mapping/status', self.on_mapping, LATCHED)
-        docking_status = commands.docking_service('docking/status', config.docking_ns)
-        sub(DockingStatus, docking_status, self.on_docking, LATCHED)
         sub(BatteryState, 'battery', self.on_battery, 10)
         sub(DiagnosticArray, config.driver_diagnostics_topic, self.on_driver, 10)
-        sub(Twist, 'cmd_vel', self.on_cmd_vel, COMMAND)
+
+    def current(self) -> dict:
+        """Return the state after the navigation, docking and cmd_vel messages received."""
+        for sub in self.polled:
+            take(sub)
+        return self.state
 
     def on_control(self, msg: ControlStatus):
         """Mode, e-stop and protective field of the control mux."""

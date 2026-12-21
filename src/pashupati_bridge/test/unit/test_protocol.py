@@ -15,6 +15,24 @@ def test_tag_quads_are_image_fractions():
     assert protocol.tag_quads(tags, 0, 0) == []
 
 
+def jpeg_header(width: int, height: int, sof: int = 0xC0) -> bytes:
+    """Return SOI, an APP0 segment and a frame header (SOFn) of a JPEG."""
+    app0 = b'\xff\xe0' + (16).to_bytes(2, 'big') + b'JFIF\x00' + bytes(9)
+    frame = bytes([0xFF, sof]) + (17).to_bytes(2, 'big') + b'\x08'
+    return b'\xff\xd8' + app0 + frame + height.to_bytes(2, 'big') + width.to_bytes(2, 'big')
+
+
+def test_jpeg_scale_keeps_the_decoded_width_at_least_the_limit():
+    """1280 wide decodes at 1/2 for 640, 1920 at 1/2, 5120 at 1/8; no frame header: full."""
+    assert protocol.jpeg_scale(jpeg_header(1280, 720), 640) == 2
+    assert protocol.jpeg_scale(jpeg_header(1279, 720), 640) == 1
+    assert protocol.jpeg_scale(jpeg_header(1920, 1080, 0xC2), 640) == 2  # progressive
+    assert protocol.jpeg_scale(jpeg_header(5120, 2880), 640) == 8
+    assert protocol.jpeg_scale(jpeg_header(640, 480), 640) == 1
+    assert protocol.jpeg_scale(b'\xff\xd8\xff\xdb', 640) == 1
+    assert protocol.jpeg_scale(b'', 640) == 1
+
+
 def test_chunks_reassemble_out_of_order():
     """Chunked payloads survive reordering."""
     payload = bytes(random.getrandbits(8) for _ in range(9000))

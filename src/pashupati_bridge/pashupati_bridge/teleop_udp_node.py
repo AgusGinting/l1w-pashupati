@@ -162,7 +162,7 @@ class TeleopUdpNode(DharmaNode):
     def on_joy(self, message: dict):
         """Publish a clamped stick command; NaN, inf and non-numbers count as 0."""
         twist = Twist()
-        docked = commands.docking_busy(self.telemetry.state['docking'])  # undock first
+        docked = commands.docking_busy(self.telemetry.current()['docking'])  # undock first
         vx, vy, wz = (0.0, 0.0, 0.0) if docked else self.limits
         twist.linear.x = protocol.clamp_axis(message.get('vx'), vx)
         twist.linear.y = protocol.clamp_axis(message.get('vy'), vy)
@@ -184,7 +184,7 @@ class TeleopUdpNode(DharmaNode):
         if name in commands.LOCAL:
             self.local_command(key, name)
             return
-        refusal = commands.docked_refusal(name, self.telemetry.state['docking'])
+        refusal = commands.docked_refusal(name, self.telemetry.current()['docking'])
         if name not in self.calls.table or refusal:
             self.ack(key, False, refusal or f'unknown command {name}')
             return
@@ -263,7 +263,7 @@ class TeleopUdpNode(DharmaNode):
             'people': self.telemetry.people(),
             'speed': self.patrol.speed,
             'net': self.pinger.summary()[0] if self.pinger is not None else None,
-            **self.telemetry.state,
+            **self.telemetry.current(),
         })  # fmt: skip
 
     def send_route(self):

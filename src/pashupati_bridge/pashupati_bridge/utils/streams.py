@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 
 from dharma_utils.math import yaw_of
@@ -16,6 +17,7 @@ from dharma_utils.ros.pointcloud import CloudError, read_xyz
 from dharma_utils.ros.tf import TfCache
 from pashupati_bridge.core import protocol
 from pashupati_bridge.core.commands import camera_period
+from pashupati_bridge.utils.polled import Polled, poll, take
 
 try:
     from apriltag_msgs.msg import AprilTagDetectionArray
@@ -33,6 +35,7 @@ class Streams:
         self.wanted = {'camera': False, 'lidar': False, 'video': False}
         self.subs: dict = {}
         self.tf: TfCache | None = None
+        self.tf_subs: list = []
         self.camera_period = 1.0 / config.camera_fps
         self.lidar_period = 1.0 / config.lidar_hz
         self.last_camera = self.last_lidar = 0.0
@@ -62,7 +65,10 @@ class Streams:
     def sync(self, live: bool):
         """Hold the stream and TF subscriptions only while a client uses them."""
         if live and self.tf is None:
-            self.tf = TfCache(self.node)
+            self.tf = TfCache(self.node)  # /tf is read only for a state or a cloud: polled
+            group = Polled()
+            self.tf_subs = [poll(self.tf.listener.tf_sub, group),
+                            poll(self.tf.listener.tf_static_sub, group)]  # fmt: skip
         elif not live and self.tf is not None:
             self.tf.listener.unregister()
             self.tf = None
@@ -70,25 +76,37 @@ class Streams:
             want = live and any(self.wanted[s] for s in streams)
             sub = self.subs.get(name)
             if want and sub is None:
-                self.subs[name] = self.node.create_subscription(kind, topic, callback, SENSOR)
+                raw = name in ('camera', 'lidar')  # deserialized only when sent (throttled)
+                self.subs[name] = self.node.create_subscription(
+                    kind, topic, callback, SENSOR, raw=raw
+                )
             elif not want and sub is not None:
                 self.node.destroy_subscription(self.subs.pop(name))
 
+    def fresh_tf(self) -> TfCache | None:
+        """Return the TF cache with every transform received so far (None without a client)."""
+        if self.tf is not None:
+            for sub in self.tf_subs:
+                take(sub)
+        return self.tf
+
     def pose(self, map_frame: str, base_frame: str):
         """Return the robot [x, y, yaw] in the map frame, or None."""
-        found = self.tf.lookup(map_frame, base_frame) if self.tf is not None else None
+        tf = self.fresh_tf()
+        found = tf.lookup(map_frame, base_frame) if tf is not None else None
         if found is None:
             return None
         m = found.matrix
         return [round(float(m[0, 3]), 3), round(float(m[1, 3]), 3), round(yaw_of(m), 3)]
 
     # ---------------------------------------------------------------- camera
-    def on_camera(self, msg):
+    def on_camera(self, data: bytes):
         """Forward a throttled JPEG frame."""
         now = time.monotonic()
         if not self.wanted['camera'] or now - self.last_camera < self.camera_period:
             return
         self.last_camera = now
+        msg = deserialize_message(data, self.sources['camera'][1])
         jpeg = (
             self.shrink(bytes(msg.data)) if isinstance(msg, CompressedImage) else self.encode(msg)
         )
@@ -109,7 +127,11 @@ class Streams:
                 self.node.log.warning('camera frames too big for the handheld and no OpenCV to '
                                       'shrink them', bytes=len(jpeg))  # fmt: skip
             return jpeg
-        img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        # libjpeg decodes at 1/2, 1/4 or 1/8 size for a third less CPU than in full + resize
+        scale = protocol.jpeg_scale(jpeg, self.config.camera_max_width)
+        flag = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2,
+                4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}[scale]  # fmt: skip
+        img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), flag)
         return self.compress(img) if img is not None else b''
 
     def encode(self, msg: Image) -> bytes:
@@ -140,14 +162,16 @@ class Streams:
         return buf.tobytes() if ok else b''
 
     # ---------------------------------------------------------------- lidar
-    def on_lidar(self, msg: PointCloud2):
+    def on_lidar(self, data: bytes):
         """Forward a throttled, voxel-downsampled cloud in the robot frame."""
         now = time.monotonic()
         if not self.wanted['lidar'] or now - self.last_lidar < self.lidar_period:
             return
         self.last_lidar = now
+        msg = deserialize_message(data, PointCloud2)
         base = self.node.robot.frames.base
-        extrinsic = self.tf.static(base, msg.header.frame_id) if self.tf is not None else None
+        tf = self.fresh_tf()
+        extrinsic = tf.static(base, msg.header.frame_id) if tf is not None else None
         if extrinsic is None:
             return
         try:

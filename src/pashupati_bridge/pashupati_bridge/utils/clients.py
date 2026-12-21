@@ -15,6 +15,7 @@ from dharma_interfaces.srv import LoadPath, LoadSite, MarkStopPoint, SetMode, St
 from dharma_utils.ros import LATCHED
 from pashupati_bridge.core import commands
 from pashupati_bridge.core.routes import route_path
+from pashupati_bridge.utils.polled import WhilePending
 
 CRUISE = 'speed.cruise'  # the follower's patrol speed
 
@@ -27,36 +28,37 @@ class CommandClients:
         self.config = config
         self.speed_range = speed_range  # () -> (low, high) m/s of the patrol speed
         self.table: dict = {}
+        self.group = WhilePending()  # ~30 clients, all idle but while a command runs
         for name, service in commands.TRIGGERS.items():
             self.add_trigger(name, commands.docking_service(service, config.docking_ns))
         self.table['set_mode'] = (
-            node.create_client(SetMode, 'control/set_mode'),
+            self.client(SetMode, 'control/set_mode'),
             lambda a: SetMode.Request(mode=commands.mode_of(a), source=config.remote_source),
         )
         self.table['mark_stop'] = (
-            node.create_client(MarkStopPoint, 'route/mark_stop_point'),
+            self.client(MarkStopPoint, 'route/mark_stop_point'),
             lambda a: MarkStopPoint.Request(
                 dwell_sec=commands.dwell_seconds(a.get('dwell', 10.0))
             ),
         )
         self.table['load_route'] = (
-            node.create_client(LoadPath, 'navigation/load_path'),
+            self.client(LoadPath, 'navigation/load_path'),
             lambda a: LoadPath.Request(path=route_path(config.sites_dir, a.get('file', ''))),
         )
         self.site = ''  # the active site (site/status), mapped by map_start
         node.create_subscription(SiteStatus, 'site/status', self.on_site, LATCHED)
         self.table['load_site'] = (  # another site resets localization: show its dock tag
-            SiteLoader(node.create_client(LoadSite, 'site/load'), lambda: self.site),
+            SiteLoader(self.client(LoadSite, 'site/load'), lambda: self.site),
             lambda a: (
                 LoadSite.Request(**commands.load_site_fields(a)),
                 commands.load_site_origin(a),
             ),
         )
         self.table['mapping_start'] = (
-            node.create_client(StartMapping, 'mapping/start'),
+            self.client(StartMapping, 'mapping/start'),
             lambda a: StartMapping.Request(**commands.mapping_start_fields(a, self.site)),
         )
-        save, stop = (node.create_client(Trigger, f'mapping/{n}') for n in ('save', 'stop'))
+        save, stop = (self.client(Trigger, f'mapping/{n}') for n in ('save', 'stop'))
         self.table['mapping_stop'] = (SaveThenStop(save, stop), commands.mapping_stop_saves)
         self.add_params('inspection_set', config.inspection_node, commands.inspection_parameters)
         self.add_params('people_set', config.people_node, commands.people_parameters)
@@ -66,20 +68,24 @@ class CommandClients:
         for name in self.robot_commands:
             self.add_trigger(name, prefix + name)
         follower = config.navigation_node.rstrip('/')
-        self.speed_client = node.create_client(GetParameters, f'{follower}/get_parameters')
+        self.speed_client = self.client(GetParameters, f'{follower}/get_parameters')
 
     def on_site(self, msg: SiteStatus):
         """Keep the active site for map_start."""
         self.site = msg.site
 
+    def client(self, srv_type, service: str):
+        """Create a service client the executor waits on only while it has a request pending."""
+        return self.node.create_client(srv_type, service, callback_group=self.group)
+
     def add_trigger(self, name: str, service: str):
         """Add a std_srvs/Trigger command."""
-        client = self.node.create_client(Trigger, service)
+        client = self.client(Trigger, service)
         self.table[name] = (client, lambda _a: Trigger.Request())
 
     def add_params(self, name: str, node_name: str, pairs_of):
         """Add a command that sets live parameters of another node."""
-        client = self.node.create_client(SetParameters, f'{node_name.rstrip("/")}/set_parameters')
+        client = self.client(SetParameters, f'{node_name.rstrip("/")}/set_parameters')
         self.table[name] = (client, lambda a: set_parameters_request(pairs_of(a)))
 
     def speed_parameters(self, args: dict) -> list:
