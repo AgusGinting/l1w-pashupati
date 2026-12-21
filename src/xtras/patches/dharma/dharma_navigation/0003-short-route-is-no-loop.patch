@@ -1,0 +1,34 @@
+diff --git a/dharma_navigation/dharma_navigation/core/path/route.py b/dharma_navigation/dharma_navigation/core/path/route.py
+index 2cc8fa7..67dccf3 100644
+--- a/dharma_navigation/dharma_navigation/core/path/route.py
++++ b/dharma_navigation/dharma_navigation/core/path/route.py
+@@ -124,7 +124,9 @@ class Route:
+ 
+     def is_closed(self, tolerance: float) -> bool:
+         """Return True when the last point is within tolerance of the first (a loop)."""
+-        return float(np.hypot(*(self.xy[-1] - self.xy[0]))) < tolerance
++        # a loop is longer than its closing gap: a short go_to route ending near its start is none
++        gap = float(np.hypot(*(self.xy[-1] - self.xy[0])))
++        return gap < tolerance and float(self.s[-1]) >= 3.0 * tolerance
+ 
+ 
+ def _segment_headings(xy: np.ndarray) -> np.ndarray:
+diff --git a/dharma_navigation/test/unit/test_path.py b/dharma_navigation/test/unit/test_path.py
+index 1e4456d..52d4d94 100644
+--- a/dharma_navigation/test/unit/test_path.py
++++ b/dharma_navigation/test/unit/test_path.py
+@@ -30,6 +30,14 @@ def test_route_needs_two_points_and_length():
+         Route.from_points([RoutePoint(0.0, 0.0), RoutePoint(math.nan, 1.0)])
+ 
+ 
++def test_a_short_route_ending_near_its_start_is_no_loop():
++    """A go_to route of 0.3 m ends within the close distance of its start: no endless laps."""
++    short = Route.from_points([RoutePoint(0.0, 0.0), RoutePoint(0.2, 0.1), RoutePoint(0.3, 0.0)])
++    assert not short.is_closed(1.0)
++    square = Route.from_points([RoutePoint(*p) for p in ((0, 0), (2, 0), (2, 2), (0, 2), (0, 0.5))])
++    assert square.is_closed(1.0)  # 7.5 m around, 0.5 m apart: a patrol loop
++
++
+ def test_route_interpolation_and_shift():
+     route = route_of([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)])
+     assert route.length == pytest.approx(4.0)
