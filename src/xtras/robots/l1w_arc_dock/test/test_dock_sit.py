@@ -130,6 +130,7 @@ class HomeDog:
         self.predock, self.home_nav_timeout, self.home_dock_timeout = [-0.55, 0.0, 0.0], 5.0, 5.0
         self.home_cancel = threading.Event()
         self.nav_state, self.nav_msg, self.nav_t = 8, '', time.monotonic()   # stale: last run
+        self.nav_left, self.home_handoff = 2.0, 0.4          # far from the pre-dock pose
         self.dock_state, self.calls, self.phases = 0, [], []
         self.planner_ok, self.nav_end, self.dock_end = planner_ok, nav_end, dock_end
         self.map_pose = lambda: (2.0, 1.0, 0.5)
@@ -159,7 +160,7 @@ class HomeDog:
 def test_go_home_straight_path_then_docks():
     dog = HomeDog()
     dog.N.home_run(dog)
-    assert dog.calls[:4] == ['goto', 'path', 'start', 'dock']
+    assert dog.calls[:6] == ['goto', 'path', 'start', 'pcancel', 'stop', 'dock']
     assert dog.phases == ['navigating', 'navigating', 'docking', 'docked']
 
 
@@ -180,4 +181,18 @@ def test_go_home_cancel_while_navigating():
 def test_go_home_uses_the_planner_when_it_plans():
     dog = HomeDog(planner_ok=True)
     dog.N.home_run(dog)
-    assert dog.calls[:2] == ['goto', 'dock'] and dog.phases[-1] == 'docked'
+    assert dog.calls[:4] == ['goto', 'pcancel', 'stop', 'dock'] and dog.phases[-1] == 'docked'
+
+def test_go_home_hands_over_to_docking_when_close_without_goal_reached():
+    dog = HomeDog(nav_end=3)                               # stays APPROACHING (replanning)
+    real = dog.later
+
+    def later(steps):
+        if steps and steps[0] == ('nav_state', 2):
+            steps = steps + [('nav_left', 0.3)]            # crept within the handoff distance
+        real(steps)
+    dog.later = later
+    t0 = time.monotonic()
+    dog.N.home_run(dog)
+    assert 'dock' in dog.calls and dog.phases[-1] == 'docked'
+    assert time.monotonic() - t0 < 4.0                     # did not wait for the nav timeout

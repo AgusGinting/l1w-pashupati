@@ -187,7 +187,10 @@ class DockSupportNode(Node):
         self.home_nav_timeout = float(p('home_nav_timeout', 180.0).value)
         self.home_dock_timeout = float(p('home_dock_timeout', 240.0).value)
         self.home_thread, self.home_cancel = None, threading.Event()
-        self.nav_state, self.nav_msg, self.nav_t = 0, '', 0.0
+        self.nav_state, self.nav_msg, self.nav_t, self.nav_left = 0, '', 0.0, float('inf')
+        # dock in reach: start docking without waiting for GOAL_REACHED (08:38/08:49 the follower
+        # crept within 5 cm but kept replanning, protective field stop on the dock, until timeout)
+        self.home_handoff = float(p('home_handoff', 0.4).value)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.home_pub = self.create_publisher(String, f'{robot_ns}/home_state', LATCHED)
@@ -473,7 +476,8 @@ class DockSupportNode(Node):
 
     # ---------------------------------------------------------------- go home
     def on_nav(self, msg):
-        self.nav_state, self.nav_msg, self.nav_t = int(msg.state), msg.message, time.monotonic()
+        self.nav_state, self.nav_msg, self.nav_left = int(msg.state), msg.message, msg.remaining
+        self.nav_t = time.monotonic()
 
     def home_phase(self, phase, message):
         self.home_now = phase
@@ -574,7 +578,11 @@ class DockSupportNode(Node):
             return ''
 
         def nav_done():
-            return nav_now(nav.GOAL_REACHED)
+            if nav_now(nav.GOAL_REACHED):
+                return True
+            moving = (nav.JOINING, nav.FOLLOWING, nav.APPROACHING, nav.PAUSED, nav.BLOCKED)
+            return (seen[0] and self.nav_t > t0 and self.nav_state in moving
+                    and self.nav_left <= self.home_handoff)
 
         why = self.home_wait(nav_done, nav_failed, self.home_nav_timeout, 'navigasi')
         if why:
@@ -582,6 +590,8 @@ class DockSupportNode(Node):
                 self.trigger(self.plan_cancel_cli, 2.0)
                 self.trigger(self.nav_stop_cli, 3.0)
             return self.home_phase('cancelled' if why == 'cancelled' else 'failed', why)
+        self.trigger(self.plan_cancel_cli, 2.0)                # docking drives from here on
+        self.trigger(self.nav_stop_cli, 3.0)
         self.home_phase('docking', 'mencari tag dan docking')
         ok, why = self.trigger(self.dock_cli, 5.0)
         if not ok:
