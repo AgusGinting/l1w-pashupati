@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 from dharma_utils.io import PathError, expand, resolve_inside
@@ -46,12 +47,27 @@ def list_sites(sites_dir: str, active: str) -> list[dict]:
             routes = sum(f.endswith('.csv') for f in os.listdir(os.path.join(directory, 'routes')))
         except OSError:
             routes = 0
-        dock = os.path.isfile(os.path.join(directory, 'tags.json'))  # its anchor tags
+        dock = has_dock(os.path.join(directory, 'tags.json'))
         sites.append(
             {'site': name, 'active': name == active, 'map': mapped > 0, 'mapped': mapped,
              'routes': routes, 'dock': dock}
         )  # fmt: skip
     return sites
+
+
+def has_dock(tags_file: str) -> bool:
+    """Return True when a site's tags hold a charging dock (role "dock", or a *dock* frame)."""
+    try:
+        with open(tags_file, encoding='utf-8') as stream:
+            tags = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(tags, dict):
+        return False
+    return any(
+        'dock' in name or (isinstance(tag, dict) and tag.get('role') == 'dock')
+        for name, tag in tags.items()
+    )
 
 
 def route_path(sites_dir: str, file) -> str:

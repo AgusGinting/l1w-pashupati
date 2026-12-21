@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 
-from pashupati_bridge.core.routes import list_routes, list_sites, route_path
+from pashupati_bridge.core.routes import has_dock, list_routes, list_sites, route_path
 import pytest
 
 
@@ -32,8 +32,9 @@ def test_sites_are_listed_with_their_map_routes_and_dock(tmp_path):
     (lobby / 'routes' / 'a.csv').write_text('x,y\n')
     (lobby / 'routes' / 'notes.txt').write_text('')
     (lobby / 'map.yaml').write_text('image: map.pgm\n')
-    (lobby / 'tags.json').write_text('{}')
+    (lobby / 'tags.json').write_text('{"charging_dock": {"x": 0.7}}')
     (tmp_path / 'gudang-2').mkdir()
+    (tmp_path / 'gudang-2' / 'tags.json').write_text('{"pillar_3": {"x": 1.0}}')
     (tmp_path / 'Bad Name').mkdir()
     (tmp_path / 'stray.txt').write_text('')
     sites = list_sites(str(tmp_path), 'lobby')
@@ -44,3 +45,12 @@ def test_sites_are_listed_with_their_map_routes_and_dock(tmp_path):
     assert lobby_site['active'] and lobby_site['map'] and lobby_site['dock']
     assert lobby_site['routes'] == 1 and lobby_site['mapped'] > 0
     assert list_sites(str(tmp_path / 'missing'), '') == []
+
+
+def test_a_dock_needs_a_dock_tag(tmp_path):
+    tags = tmp_path / 'tags.json'
+    assert not has_dock(str(tags))  # no file
+    for text, dock in (('{"pillar": {}}', False), ('{"a": {"role": "dock"}}', True),
+                       ('{"charging_dock": {}}', True), ('not json', False), ('[1]', False)):
+        tags.write_text(text)
+        assert has_dock(str(tags)) is dock, text
