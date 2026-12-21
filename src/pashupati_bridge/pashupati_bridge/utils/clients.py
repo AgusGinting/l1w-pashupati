@@ -46,8 +46,11 @@ class CommandClients:
         self.site = ''  # the active site (site/status), mapped by map_start
         node.create_subscription(SiteStatus, 'site/status', self.on_site, LATCHED)
         self.table['load_site'] = (  # another site resets localization: show its dock tag
-            node.create_client(LoadSite, 'site/load'),
-            lambda a: LoadSite.Request(**commands.load_site_fields(a)),
+            SiteLoader(node.create_client(LoadSite, 'site/load'), lambda: self.site),
+            lambda a: (
+                LoadSite.Request(**commands.load_site_fields(a)),
+                commands.load_site_origin(a),
+            ),
         )
         self.table['mapping_start'] = (
             node.create_client(StartMapping, 'mapping/start'),
@@ -123,6 +126,40 @@ class SaveThenStop:
 
         first = self.save if save else self.stop
         first.call_async(Trigger.Request()).add_done_callback(saved if save else stopped)
+        return result
+
+
+class SiteLoader:
+    """load_site; origin: true sets no start point: the L1W takes its pose only from a dock tag."""
+
+    def __init__(self, client, active):
+        self.client = client
+        self.active = active  # () -> the active site
+        self.srv_name = client.srv_name
+
+    def service_is_ready(self) -> bool:
+        """site/load is up."""
+        return self.client.service_is_ready()
+
+    def call_async(self, job: tuple) -> Future:
+        """Load (request, origin): origin on the active site is refused, on another one noted."""
+        request, origin = job
+        result = Future()
+        if origin and request.site == self.active():  # the app's "Set di titik awal" reads only ok
+            result.set_result(LoadSite.Response(success=False, message=commands.NOT_LOCALIZED))
+            return result
+
+        def loaded(future):
+            try:
+                answer = future.result()
+            except Exception as error:  # the server raised: the caller reports it
+                result.set_exception(error)
+                return
+            if origin and answer.success:  # the L1W takes its pose only from a dock tag
+                answer.message = commands.origin_reply(request.site)
+            result.set_result(answer)
+
+        self.client.call_async(request).add_done_callback(loaded)
         return result
 
 

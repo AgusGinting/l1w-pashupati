@@ -96,3 +96,11 @@ def test_load_site_takes_a_valid_site_name():
     for args in ({}, {'site': ''}, {'site': '../etc'}, {'site': 'Lobby'}, {'site': 3}):
         with pytest.raises(ValueError):
             commands.load_site_fields(args)
+
+
+def test_load_site_origin_is_a_bool_and_its_reply_reads_not_localized():
+    assert commands.load_site_origin({}) is False
+    assert commands.load_site_origin({'origin': True}) is True
+    with pytest.raises(ValueError):
+        commands.load_site_origin({'origin': 'yes'})
+    assert commands.origin_reply('lobby').startswith('loaded lobby, not localized: ')

@@ -27,6 +27,7 @@ TRIGGERS = {
     'mapping_save': 'mapping/save',
 }
 SITE_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')  # as site_manager_node takes them
+NOT_LOCALIZED = 'not localized: the L1W localizes only from its dock tag (Lokalisasi dari tag)'
 DOCKING = 'docking'  # namespace of the docking services in TRIGGERS (TeleopConfig.docking_ns)
 # state.docking words while the robot is on, at or moving onto the dock, and what then waits
 DOCK_BUSY = ('going', 'aligning', 'program', 'docked', 'undocking')
@@ -97,6 +98,19 @@ def load_site_fields(args: dict) -> dict:
     if not isinstance(site, str) or not SITE_NAME.match(site):
         raise ValueError(f'site {str(site)[:48]!r}: not 1-48 of a-z 0-9 _ -')
     return {'site': site}
+
+
+def load_site_origin(args: dict) -> bool:
+    """Return the origin flag of a load_site (true: the app asks to take the pose as the start)."""
+    origin = args.get('origin', False)
+    if not isinstance(origin, bool):
+        raise ValueError('origin must be true or false')
+    return origin
+
+
+def origin_reply(site: str) -> str:
+    """Return the load_site message of origin: true on another site: loaded, not localized."""
+    return f'loaded {site}, {NOT_LOCALIZED}'
 
 
 def dwell_seconds(value) -> float:
