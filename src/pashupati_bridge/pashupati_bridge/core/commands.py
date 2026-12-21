@@ -24,7 +24,10 @@ TRIGGERS = {
     'dock_start': 'docking/dock',  # the app's names for dock and undock
     'dock_stop': 'docking/undock',
     'trip_reset': 'odometry/trip_reset',
+    'map_save': 'mapping/save',
+    'map_stop': 'mapping/stop',
 }
+SITE_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')  # as site_manager_node takes them
 DOCKING = 'docking'  # namespace of the docking services in TRIGGERS (TeleopConfig.docking_ns)
 # state.docking words while the robot is on, at or moving onto the dock, and what then waits
 DOCK_BUSY = ('going', 'aligning', 'program', 'docked', 'undocking')
@@ -68,6 +71,17 @@ def mode_of(args: dict) -> str:
     if mode not in MODES:
         raise ValueError(f'mode must be auto or remote, got {mode[:20]!r}')
     return mode
+
+
+def map_start_fields(args: dict, active_site: str) -> dict:
+    """Return StartMapping fields of a map_start: the given or else the active site, reset."""
+    site = args.get('site') or active_site
+    if not isinstance(site, str) or not SITE_NAME.match(site):
+        raise ValueError(f'site {str(site)[:48]!r}: no active site, or not 1-48 of a-z 0-9 _ -')
+    reset = args.get('reset', False)
+    if not isinstance(reset, bool):
+        raise ValueError('reset must be true or false')
+    return {'site': site, 'reset': reset}
 
 
 def dwell_seconds(value) -> float:

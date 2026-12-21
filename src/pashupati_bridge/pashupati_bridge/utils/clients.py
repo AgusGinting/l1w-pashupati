@@ -9,7 +9,9 @@ from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters, SetParameters
 from std_srvs.srv import Trigger
 
-from dharma_interfaces.srv import LoadPath, MarkStopPoint, SetMode
+from dharma_interfaces.msg import SiteStatus
+from dharma_interfaces.srv import LoadPath, MarkStopPoint, SetMode, StartMapping
+from dharma_utils.ros import LATCHED
 from pashupati_bridge.core import commands
 from pashupati_bridge.core.routes import route_path
 
@@ -40,6 +42,12 @@ class CommandClients:
             node.create_client(LoadPath, 'navigation/load_path'),
             lambda a: LoadPath.Request(path=route_path(config.sites_dir, a.get('file', ''))),
         )
+        self.site = ''  # the active site (site/status), mapped by map_start
+        node.create_subscription(SiteStatus, 'site/status', self.on_site, LATCHED)
+        self.table['map_start'] = (
+            node.create_client(StartMapping, 'mapping/start'),
+            lambda a: StartMapping.Request(**commands.map_start_fields(a, self.site)),
+        )
         self.add_params('inspection_set', config.inspection_node, commands.inspection_parameters)
         self.add_params('people_set', config.people_node, commands.people_parameters)
         self.add_params('nav_speed', config.navigation_node, self.speed_parameters)
@@ -49,6 +57,10 @@ class CommandClients:
             self.add_trigger(name, prefix + name)
         follower = config.navigation_node.rstrip('/')
         self.speed_client = node.create_client(GetParameters, f'{follower}/get_parameters')
+
+    def on_site(self, msg: SiteStatus):
+        """Keep the active site for map_start."""
+        self.site = msg.site
 
     def add_trigger(self, name: str, service: str):
         """Add a std_srvs/Trigger command."""

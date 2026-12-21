@@ -11,6 +11,17 @@ def test_every_trigger_is_a_dharma_service():
     assert commands.TRIGGERS['dock'] == 'docking/dock'
     assert commands.TRIGGERS['dock_start'] == 'docking/dock'
     assert commands.TRIGGERS['dock_stop'] == 'docking/undock'
+    assert commands.TRIGGERS['map_save'] == 'mapping/save'
+    assert commands.TRIGGERS['map_stop'] == 'mapping/stop'
+
+
+def test_map_start_maps_the_active_site_unless_one_is_given():
+    assert commands.map_start_fields({}, 'mall_lippo') == {'site': 'mall_lippo', 'reset': False}
+    assert commands.map_start_fields({'reset': True}, 'lobby') == {'site': 'lobby', 'reset': True}
+    assert commands.map_start_fields({'site': 'gudang-2'}, 'lobby')['site'] == 'gudang-2'
+    for args, active in (({}, ''), ({'site': '../etc'}, 'lobby'), ({'reset': 'yes'}, 'lobby')):
+        with pytest.raises(ValueError):
+            commands.map_start_fields(args, active)
 
 
 def test_docking_services_follow_the_docking_namespace():
