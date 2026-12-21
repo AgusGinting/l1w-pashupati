@@ -91,6 +91,14 @@ def mapping_start_fields(args: dict, active_site: str) -> dict:
     return {'site': site, 'reset': reset}
 
 
+def load_site_fields(args: dict) -> dict:
+    """Return LoadSite fields of a load_site: the site to make active (its map, tags, routes)."""
+    site = args.get('site')
+    if not isinstance(site, str) or not SITE_NAME.match(site):
+        raise ValueError(f'site {str(site)[:48]!r}: not 1-48 of a-z 0-9 _ -')
+    return {'site': site}
+
+
 def dwell_seconds(value) -> float:
     """Validate a stop-point dwell time from the handheld (0 < dwell <= 1 h)."""
     dwell = number(value)

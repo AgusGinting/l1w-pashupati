@@ -89,3 +89,10 @@ def test_mapping_stop_saves_unless_told_not_to():
     assert commands.mapping_stop_saves({'save': False}) is False
     with pytest.raises(ValueError):
         commands.mapping_stop_saves({'save': 'no'})
+
+
+def test_load_site_takes_a_valid_site_name():
+    assert commands.load_site_fields({'site': 'kantor'}) == {'site': 'kantor'}
+    for args in ({}, {'site': ''}, {'site': '../etc'}, {'site': 'Lobby'}, {'site': 3}):
+        with pytest.raises(ValueError):
+            commands.load_site_fields(args)

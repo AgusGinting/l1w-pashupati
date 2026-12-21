@@ -11,7 +11,7 @@ from rclpy.task import Future
 from std_srvs.srv import Trigger
 
 from dharma_interfaces.msg import SiteStatus
-from dharma_interfaces.srv import LoadPath, MarkStopPoint, SetMode, StartMapping
+from dharma_interfaces.srv import LoadPath, LoadSite, MarkStopPoint, SetMode, StartMapping
 from dharma_utils.ros import LATCHED
 from pashupati_bridge.core import commands
 from pashupati_bridge.core.routes import route_path
@@ -45,6 +45,10 @@ class CommandClients:
         )
         self.site = ''  # the active site (site/status), mapped by map_start
         node.create_subscription(SiteStatus, 'site/status', self.on_site, LATCHED)
+        self.table['load_site'] = (  # another site resets localization: show its dock tag
+            node.create_client(LoadSite, 'site/load'),
+            lambda a: LoadSite.Request(**commands.load_site_fields(a)),
+        )
         self.table['mapping_start'] = (
             node.create_client(StartMapping, 'mapping/start'),
             lambda a: StartMapping.Request(**commands.mapping_start_fields(a, self.site)),
