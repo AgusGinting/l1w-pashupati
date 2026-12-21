@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 
-from pashupati_bridge.core.routes import has_dock, list_routes, list_sites, route_path
+from pashupati_bridge.core.routes import has_dock, list_routes, route_path, sites_in
 import pytest
 
 
@@ -37,14 +37,14 @@ def test_sites_are_listed_with_their_map_routes_and_dock(tmp_path):
     (tmp_path / 'gudang-2' / 'tags.json').write_text('{"pillar_3": {"x": 1.0}}')
     (tmp_path / 'Bad Name').mkdir()
     (tmp_path / 'stray.txt').write_text('')
-    sites = list_sites(str(tmp_path), 'lobby')
+    sites = sites_in(str(tmp_path), 'lobby')
     assert [s['site'] for s in sites] == ['gudang-2', 'lobby']
     gudang, lobby_site = sites
     assert gudang == {'site': 'gudang-2', 'active': False, 'map': False, 'mapped': 0,
                       'routes': 0, 'dock': False}  # fmt: skip
     assert lobby_site['active'] and lobby_site['map'] and lobby_site['dock']
     assert lobby_site['routes'] == 1 and lobby_site['mapped'] > 0
-    assert list_sites(str(tmp_path / 'missing'), '') == []
+    assert sites_in(str(tmp_path / 'missing'), '') == []
 
 
 def test_a_dock_needs_a_dock_tag(tmp_path):

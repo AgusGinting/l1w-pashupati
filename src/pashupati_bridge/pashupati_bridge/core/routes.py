@@ -26,7 +26,7 @@ def list_routes(sites_dir: str) -> list[str]:
     return [path for _, path in sorted(found, reverse=True)[:MAX_ROUTES]]
 
 
-def list_sites(sites_dir: str, active: str) -> list[dict]:
+def sites_in(sites_dir: str, active: str) -> list[dict]:
     """Return every site under sites_dir: {site, active, map, mapped (epoch s), routes, dock}."""
     root = os.path.realpath(expand(sites_dir))
     try:
