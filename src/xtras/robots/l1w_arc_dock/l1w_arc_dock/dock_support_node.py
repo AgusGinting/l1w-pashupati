@@ -25,16 +25,18 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformListener
-from dharma_interfaces.msg import DockingStatus, NavigationStatus, Waypoint
+from dharma_interfaces.msg import (DockingStatus, LocalizationStatus, NavigationStatus,
+                                   SiteStatus, Waypoint)
 from dharma_interfaces.srv import GoTo, SetPath
 
 from l1w_arc_dock import dock_geometry as g
+from l1w_arc_dock.seat_pose import dock_tag, seated_pose
 
 S = DockingStatus
 # l1w_driver control_mode names (/l1w/diagnostics): crawl (sit_down) -> stand keeps the soft stop,
@@ -210,6 +212,19 @@ class DockSupportNode(Node):
         self.create_service(Trigger, f'{robot_ns}/go_home_cancel', self.srv_go_home_cancel,
                             callback_group=cb)
         self.home_phase('idle', '')
+        # localize on the dock: seated (docked or dock powered), base_link stands seat_distance in
+        # front of the site's dock tag; no camera needed (11:10 the front camera starved: no tag)
+        self.seat_distance = float(p('seat_distance', 0.725).value)
+        self.seat_auto = bool(p('seat_localize', True).value)  # when NONE, while seated
+        self.sites_dir = p('sites_dir', '~/.pashupati/sites').value
+        self.site, self.seat_sent = '', -1e9
+        self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
+        self.create_subscription(SiteStatus, '/site/status', self.on_site, LATCHED,
+                                 callback_group=cb)
+        self.create_subscription(LocalizationStatus, '/localization/status', self.on_localization,
+                                 LATCHED, callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/localize_dock', self.srv_localize_dock,
+                            callback_group=cb)
         self.create_timer(1.0 / rate, self.tick, callback_group=cb)
         self.get_logger().info(
             f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
@@ -661,6 +676,50 @@ class DockSupportNode(Node):
         ok, why = self.run_power('power_on', 'on')
         res.success, res.message = ok, 'dock ON, mengisi' if ok else f'dock gagal ON: {why}'
         self.get_logger().info(f'dock_power/on: {res.message}')
+        return res
+
+    def on_site(self, msg):
+        self.site = msg.site
+
+    def on_localization(self, msg):
+        """Lost while seated (reboot, site switch): localize from the dock, every 10 s at most."""
+        if msg.state == LocalizationStatus.NONE and self.seat_auto and self.seated() \
+                and time.monotonic() - self.seat_sent > 10.0:
+            self.get_logger().info(f'localize_dock (otomatis): {self.localize_seated()[1]}')
+
+    def seated(self):
+        with self.lock:
+            return self.dock_state == S.DOCKED or self.power == 'on'
+
+    def localize_seated(self):
+        """Publish the seated map pose as a pose estimate; (ok, message for the operator)."""
+        self.seat_sent = time.monotonic()
+        try:
+            tag = dock_tag(self.sites_dir, self.site, self.tag_frame)
+            x, y, yaw = seated_pose(tag, self.seat_distance)
+        except ValueError as e:
+            return False, str(e)
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id, msg.header.stamp = 'map', self.get_clock().now().to_msg()
+        pose = msg.pose.pose
+        pose.position.x, pose.position.y = x, y
+        pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        cov = [0.0] * 36
+        # shortcut: the seat is taken as straight in front of the tag (seats measured within
+        # 2.5 cm sideways, 0.715-0.739 m deep); use the vendor seat pose if that is not enough
+        cov[0] = cov[7] = 0.03 ** 2
+        cov[35] = math.radians(2.0) ** 2
+        msg.pose.covariance = cov
+        self.pose_pub.publish(msg)
+        return True, (f'terlokalisasi di dock {self.site}: x {x:+.2f} y {y:+.2f} '
+                      f'yaw {math.degrees(yaw):+.0f} deg')
+
+    def srv_localize_dock(self, req, res):
+        if self.seated():
+            res.success, res.message = self.localize_seated()
+        else:
+            res.success, res.message = False, 'robot tidak duduk di dock (dock belum menyala)'
+        self.get_logger().info(f'localize_dock: {res.message}')
         return res
 
     def srv_power_off(self, req, res):

@@ -9,7 +9,7 @@ teleop_udp_node:
   ros__parameters:
     docking_ns: l1w/docking  # arc_dock_node (vendor ARC docking)
     token: "change-me" # the same in the handheld
-    robot_commands: [stand_up, crawl, dock_sit, emergency_stop, sdk_control_right, go_home, go_home_cancel] # crawl: the SDK sit_down (a crawl pose); dock_sit: motor stop once still (sits softly)
+    robot_commands: [stand_up, crawl, dock_sit, emergency_stop, sdk_control_right, go_home, go_home_cancel, localize_dock] # crawl: the SDK sit_down (a crawl pose); dock_sit: motor stop once still (sits softly)
 
 # Only started with L1W_DOCK_MODE=sdk and DOCKING=true (pashupati.env); then docking_ns above and
 # in fleet_uplink_node goes back to docking. Values from l1w_arc_dock/config/l1w_docking_sdk.yaml.
