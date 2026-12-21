@@ -1,0 +1,68 @@
+--- a/dharma_control/dharma_control/core/field.py
++++ b/dharma_control/dharma_control/core/field.py
+@@ -58,7 +58,7 @@
+         if remote and not self.config.in_remote:
+             return FieldResult(cmd, FieldState.OFF, clearance)
+         margin = self.config.remote_margin if remote else self.config.margin
+-        out = self.apply(cmd, view.points, margin)
++        out = self.apply(cmd, view.points, margin, clearance)
+         return FieldResult(out, _state(cmd, out), clearance, speed_ratio(cmd, out))
+ 
+     def clearance(self, cmd: Command, points: np.ndarray) -> float:
+@@ -69,9 +69,9 @@
+         ux, uy = cmd.vx / speed, cmd.vy / speed
+         return swept_clearance(self.footprint, ux, uy, points, self.config.lateral_margin)
+ 
+-    def apply(self, cmd: Command, points: np.ndarray, margin: float) -> Command:
++    def apply(self, cmd: Command, points: np.ndarray, margin: float, clearance=None) -> Command:
+         """Limit translation, rotation and their combination for obstacle points (robot frame)."""
+-        vx, vy = self._translation(cmd, points, margin)
++        vx, vy = self._translation(cmd, points, margin, clearance)
+         out = Command(vx, vy, self._rotation(cmd.wz, points))
+         lim = self.limits
+         person = self.config.human_speed * (lim.reaction_time + self.arc.braking_time(out))
+@@ -93,11 +93,12 @@
+             return cmd
+         return cmd.scaled(speed / fastest)
+ 
+-    def _translation(self, cmd: Command, points: np.ndarray, margin: float) -> tuple:
++    def _translation(self, cmd: Command, points: np.ndarray, margin: float, clearance) -> tuple:
+         speed = cmd.speed
+         if speed <= EPS:
+             return cmd.vx, cmd.vy
+-        room = self.clearance(cmd, points) - margin
++        # clearance: self.clearance(cmd, points) when the caller has it already (same value)
++        room = (self.clearance(cmd, points) if clearance is None else clearance) - margin
+         lim = self.limits
+         allowed = separation_speed(room, lim.max_decel, lim.reaction_time, self.config.human_speed)
+         if allowed >= speed:
+--- a/dharma_control/test/unit/test_field.py
++++ b/dharma_control/test/unit/test_field.py
+@@ -10,6 +10,7 @@
+ from dharma_control.core.config import FieldConfig
+ from dharma_control.core.field import FieldState, ProtectiveField
+ from dharma_control.core.scan import ScanState, ScanView
++from dharma_utils.math import default_rng
+ from dharma_utils.robot import RobotProfile
+ from dharma_utils.safety import rotation_room, stopping_distance
+ 
+@@ -185,3 +186,19 @@
+     fully = ScanView(ScanState.BLIND, np.empty((0, 2)), 72, 'x', blind, width)
+     out = FIELD.limit(Command(0.3, 0.0, 0.0), fully, remote=True).command
+     assert out.vx == pytest.approx(CFG.remote_degraded_speed)  # blind sensor: creep only
++
++
++def test_limit_reuses_the_clearance_with_the_same_result():
++    """The clearance limit() reports is the one apply() would compute again: same commands."""
++    rng = default_rng(7)
++    for field in (FIELD, ProtectiveField(ROBOT, FieldConfig())):
++        for _ in range(300):
++            points = rng.uniform(-3.0, 3.0, size=(int(rng.integers(0, 40)), 2))
++            cmd = Command(*rng.uniform(-0.8, 0.8, size=3))
++            remote = bool(rng.integers(0, 2))
++            result = field.limit(cmd, ok(points), remote)
++            if remote and not field.config.in_remote:
++                continue
++            margin = field.config.remote_margin if remote else field.config.margin
++            assert result.command == field.apply(cmd, points, margin)
++            assert result.clearance == field.clearance(cmd, points)

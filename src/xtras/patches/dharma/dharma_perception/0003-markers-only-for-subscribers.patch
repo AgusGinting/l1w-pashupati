@@ -1,0 +1,64 @@
+--- a/dharma_perception/lidar_sector_node.py
++++ b/dharma_perception/lidar_sector_node.py
+@@ -220,7 +220,8 @@
+         self._front_pub.publish(sector_scan(header, self.pipeline.front, result.front))
+         if self._safety_pub is not None:
+             self._safety_pub.publish(sector_scan(header, self.pipeline.safety, result.safety))
+-        if self._markers_pub is not None:
++        # markers only for a subscriber (RViz): building them was ~2 % of a core at 10 Hz
++        if self._markers_pub is not None and self._markers_pub.get_subscription_count():
+             marker_header = Header(frame_id=self.base)  # stamp 0: RViz uses the latest TF
+             self._markers_pub.publish(
+                 scan_markers(marker_header, self.pipeline.front, self.pipeline.safety, result)
+--- a/test/ros/test_lidar_outputs.py
++++ b/test/ros/test_lidar_outputs.py
+@@ -0,0 +1,49 @@
++"""lidar_sector_node markers: built (and published) only while perception/obstacles has a reader."""
++
++from __future__ import annotations
++
++import numpy as np
++from test_lidar_sector_node import Rig, box, room
++from visualization_msgs.msg import MarkerArray
++
++from dharma_perception import lidar_sector_node
++from dharma_utils.testing import Collector, wait_for
++
++
++def test_markers_are_built_only_for_a_subscriber(monkeypatch):
++    calls = []
++    original = lidar_sector_node.scan_markers
++
++    def counting(*args):
++        calls.append(1)
++        return original(*args)
++
++    monkeypatch.setattr(lidar_sector_node, 'scan_markers', counting)
++    r = Rig()
++    try:
++        assert r.node._markers_pub is not None  # publish_markers defaults on
++        front, safety = r.livox(np.vstack((room(), box(1.0))))
++        assert min(front.ranges) < 1.1 and min(safety.ranges) < 1.1
++        assert not calls  # nobody listens: no markers built
++        markers = Collector(r.helper, MarkerArray, 'perception/obstacles', 1)
++        assert wait_for(lambda: r.node._markers_pub.get_subscription_count() > 0, 5.0)
++        for _ in range(20):
++            r.livox(np.vstack((room(), box(1.0))))
++            if markers.wait(1, 0.5):
++                break
++        assert calls and markers.last is not None
++        spheres = {m.ns: m for m in markers.last.markers}
++        assert {'front', 'safety', 'memory', 'depth'} <= set(spheres)
++        assert len(spheres['front'].points) > 0  # the box ahead is a front hit
++    finally:
++        r.close()
++
++
++def test_markers_off_publish_nothing():
++    r = Rig(publish_markers=False)
++    try:
++        assert r.node._markers_pub is None
++        front, _ = r.livox(np.vstack((room(), box(1.0))))
++        assert min(front.ranges) < 1.1
++    finally:
++        r.close()
