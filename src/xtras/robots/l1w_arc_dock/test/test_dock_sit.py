@@ -1,4 +1,5 @@
 """dock_sit stillness check and REMOTE -> SDK flip (needs the ROS env for the node module import)."""
+import threading
 import time
 from types import SimpleNamespace as NS
 
@@ -115,3 +116,68 @@ def test_stand_gives_up_within_deadline():
     res = DockSupportNode.srv_stand(dog, None, NS(success=None, message=''))
     assert not res.success and dog.asks >= 2
     assert time.monotonic() - t0 < dog.sit_deadline + 0.5
+
+
+class HomeDog:
+    """go_home fake: navigation and docking answer like the stack, on a background clock."""
+
+    def __init__(self, planner_ok=False, nav_end=8, dock_end=8):   # 8 = GOAL_REACHED / DOCKED
+        from l1w_arc_dock.dock_support_node import DockSupportNode
+        self.N = DockSupportNode
+        self.goto_cli, self.path_cli, self.nav_start_cli = 'goto', 'path', 'start'
+        self.nav_stop_cli, self.plan_cancel_cli = 'stop', 'pcancel'
+        self.dock_cli, self.dock_cancel_cli = 'dock', 'dcancel'
+        self.predock, self.home_nav_timeout, self.home_dock_timeout = [-0.55, 0.0, 0.0], 5.0, 5.0
+        self.home_cancel = threading.Event()
+        self.nav_state, self.nav_msg, self.nav_t = 8, '', time.monotonic()   # stale: last run
+        self.dock_state, self.calls, self.phases = 0, [], []
+        self.planner_ok, self.nav_end, self.dock_end = planner_ok, nav_end, dock_end
+        self.map_pose = lambda: (2.0, 1.0, 0.5)
+        self.home_drive = lambda: self.N.home_drive(self)
+        self.home_wait = lambda *a: self.N.home_wait(self, *a)
+        self.home_phase = lambda phase, msg: self.phases.append(phase)
+
+    def later(self, steps):
+        def run():
+            for attr, value in steps:
+                time.sleep(0.3)
+                setattr(self, attr, value)
+                self.nav_t = time.monotonic()
+        threading.Thread(target=run, daemon=True).start()
+
+    def trigger(self, cli, timeout=3.0, req=None):
+        self.calls.append(cli)
+        if cli == 'goto' and not self.planner_ok:
+            return False, 'map not usable'
+        if cli in ('start', 'goto'):
+            self.later([('nav_state', 2), ('nav_state', self.nav_end)])
+        if cli == 'dock':
+            self.later([('dock_state', 1), ('dock_state', self.dock_end)])
+        return True, 'ok'
+
+
+def test_go_home_straight_path_then_docks():
+    dog = HomeDog()
+    dog.N.home_run(dog)
+    assert dog.calls[:4] == ['goto', 'path', 'start', 'dock']
+    assert dog.phases == ['navigating', 'navigating', 'docking', 'docked']
+
+
+def test_go_home_navigation_failure_stops_and_reports():
+    dog = HomeDog(nav_end=9)                               # FAILED
+    dog.N.home_run(dog)
+    assert 'dock' not in dog.calls and dog.phases[-1] == 'failed'
+    assert 'stop' in dog.calls
+
+
+def test_go_home_cancel_while_navigating():
+    dog = HomeDog(nav_end=2)                               # never arrives
+    threading.Timer(0.8, dog.home_cancel.set).start()
+    dog.N.home_run(dog)
+    assert dog.phases[-1] == 'cancelled' and 'dock' not in dog.calls
+
+
+def test_go_home_uses_the_planner_when_it_plans():
+    dog = HomeDog(planner_ok=True)
+    dog.N.home_run(dog)
+    assert dog.calls[:2] == ['goto', 'dock'] and dog.phases[-1] == 'docked'

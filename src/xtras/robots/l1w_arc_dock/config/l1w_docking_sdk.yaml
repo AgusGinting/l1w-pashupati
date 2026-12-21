@@ -28,11 +28,15 @@ docking_node:
       realign_lateral: 0.08         # 06:47: 0.06 + 6 deg recentred >10x per approach (leg sway)
       yaw_tolerance_deg: 2.0
       realign_yaw_deg: 10.0
+      start_distance: 0.5           # farther than ~1.25 m from the tag: walk in, no centring (user 08:0x: centring far away backed / stalled)
       taper_distance: 0.5           # realign_* narrow to settle tol (3 cm, 4 deg) over the last 0.5 m before blind (06:48 failed lateral 3.5 cm)
     approach:
       speed: 0.12                   # 06:47 (0.08 took ~80 s); 0.15 hit the dock plate with 5 cm lateral error
       min_speed: 0.03
       blind_distance: 0.15          # tag pose stays fresh to the seat (0.674 m, conf 1.0); 0.35 left 35 cm to odom
+    supervision:
+      search_turn_rate: 0.25        # tag not in view (go_home): turn in place to find it
+      search_timeout_sec: 30.0      # one full turn at 0.25 rad/s is ~25 s
     settle:
       distance_tolerance: 0.04      # 0.02 failed 3x on 2-4 cm overshoot + backed off (06:45)
       lateral_tolerance: 0.03
@@ -56,6 +60,7 @@ docking_node:
 
 dock_support_node:
   ros__parameters:
+    predock: [-0.55, 0.0, 0.0]      # go_home target (map x y yaw): 1.3 m in front of the tag; map origin = seated
     still_threshold: 0.03            # stillness is not what makes it soft (05:39 soft after a 12 s timeout); short settle only
     still_hold: 0.5               # stillness is not needed for the soft stop; long waits let it creep
     still_timeout: 3.0              # sit promptly at the dock (13-15 s standing crept ~5 cm, 06:02)

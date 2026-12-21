@@ -30,8 +30,9 @@ from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
-from dharma_interfaces.msg import DockingStatus
+from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformListener
+from dharma_interfaces.msg import DockingStatus, NavigationStatus, Waypoint
+from dharma_interfaces.srv import GoTo, SetPath
 
 from l1w_arc_dock import dock_geometry as g
 
@@ -180,6 +181,29 @@ class DockSupportNode(Node):
         self.create_service(Trigger, f'{robot_ns}/dock_sit', self.srv_sit, callback_group=cb)
         self.stand_cli = self.create_client(Trigger, f'{robot_ns}/stand_up', callback_group=cb)
         self.create_service(Trigger, f'{robot_ns}/dock_stand', self.srv_stand, callback_group=cb)
+        # go home: planner go_to (or a straight path when the site has no map) to the pre-dock
+        # pose in front of the tag, then docking (which turns to find the tag if needed)
+        self.predock = [float(v) for v in p('predock', [-0.55, 0.0, 0.0]).value]  # map x y yaw
+        self.home_nav_timeout = float(p('home_nav_timeout', 180.0).value)
+        self.home_dock_timeout = float(p('home_dock_timeout', 240.0).value)
+        self.home_thread, self.home_cancel = None, threading.Event()
+        self.nav_state, self.nav_msg, self.nav_t = 0, '', 0.0
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.home_pub = self.create_publisher(String, f'{robot_ns}/home_state', LATCHED)
+        self.goto_cli = self.create_client(GoTo, '/planner/go_to', callback_group=cb)
+        self.path_cli = self.create_client(SetPath, '/navigation/set_path', callback_group=cb)
+        self.nav_start_cli = self.create_client(Trigger, '/navigation/start', callback_group=cb)
+        self.nav_stop_cli = self.create_client(Trigger, '/navigation/stop', callback_group=cb)
+        self.plan_cancel_cli = self.create_client(Trigger, '/planner/cancel', callback_group=cb)
+        self.dock_cli = self.create_client(Trigger, '/docking/dock', callback_group=cb)
+        self.dock_cancel_cli = self.create_client(Trigger, '/docking/cancel', callback_group=cb)
+        self.create_subscription(NavigationStatus, '/navigation/status', self.on_nav, 10,
+                                 callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/go_home', self.srv_go_home, callback_group=cb)
+        self.create_service(Trigger, f'{robot_ns}/go_home_cancel', self.srv_go_home_cancel,
+                            callback_group=cb)
+        self.home_phase('idle', '')
         self.create_timer(1.0 / rate, self.tick, callback_group=cb)
         self.get_logger().info(
             f'dock support: TF {self.camera_frame} -> {self.dockbase_frame} -> {self.tag_frame}, '
@@ -321,12 +345,13 @@ class DockSupportNode(Node):
                         self.soft_armed = False   # stood up from passive: soft stop lost
                     self.control_mode, self.control_mode_t = kv.value, time.monotonic()
 
-    def trigger(self, cli, timeout=3.0):
-        """Call a Trigger client from a callback thread within `timeout` s; (ok, message)."""
+    def trigger(self, cli, timeout=3.0, req=None):
+        """Call a client (Trigger unless req) from a callback thread within `timeout` s;
+        (ok, message)."""
         t0 = time.monotonic()
         if not cli.wait_for_service(timeout_sec=min(2.0, timeout)):
             return False, f'{cli.srv_name} tidak tersedia'
-        fut = cli.call_async(Trigger.Request())
+        fut = cli.call_async(req if req is not None else Trigger.Request())
         done = threading.Event()
         fut.add_done_callback(lambda _: done.set())
         if not done.wait(max(0.5, timeout - (time.monotonic() - t0))) or fut.result() is None:
@@ -445,6 +470,142 @@ class DockSupportNode(Node):
                        f'(control_mode={self.control_mode})')
         self.get_logger().error(f'dock_stand: {res.message}')
         return res
+
+    # ---------------------------------------------------------------- go home
+    def on_nav(self, msg):
+        self.nav_state, self.nav_msg, self.nav_t = int(msg.state), msg.message, time.monotonic()
+
+    def home_phase(self, phase, message):
+        self.home_now = phase
+        self.home_pub.publish(String(data=json.dumps({'phase': phase, 'message': message})))
+        text = f'go_home: {phase} {message}'.rstrip()
+        if phase == 'failed':          # one call site per severity (rclpy refuses a change)
+            self.get_logger().error(text)
+        else:
+            self.get_logger().info(text)
+
+    def srv_go_home(self, req, res):
+        with self.lock:
+            if self.home_thread is not None and self.home_thread.is_alive():
+                res.success, res.message = False, f'sudah berjalan ({self.home_now})'
+                return res
+            if self.dock_state == S.DOCKED or self.dock_state not in (S.IDLE, S.FAILED):
+                res.success, res.message = False, f'docking sibuk/di dock (state {self.dock_state})'
+                return res
+            self.home_cancel.clear()
+            self.home_thread = threading.Thread(target=self.home_run, daemon=True)
+            self.home_thread.start()
+        res.success, res.message = True, 'started'
+        return res
+
+    def srv_go_home_cancel(self, req, res):
+        running = self.home_thread is not None and self.home_thread.is_alive()
+        self.home_cancel.set()
+        if running and self.home_now == 'docking':
+            self.trigger(self.dock_cancel_cli, 3.0)
+        elif running:
+            self.trigger(self.plan_cancel_cli, 2.0)
+            self.trigger(self.nav_stop_cli, 3.0)
+        res.success, res.message = True, 'cancelled' if running else 'tidak sedang pulang'
+        return res
+
+    def map_pose(self):
+        """The robot's (x, y, yaw) in the map, or None."""
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'base_link', Time()).transform
+        except Exception:                                  # noqa: BLE001 (tf2 raises several)
+            return None
+        q = t.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return t.translation.x, t.translation.y, yaw
+
+    def home_drive(self):
+        """Start navigation to the pre-dock pose: planner first, a straight path without a map."""
+        x, y, yaw = self.predock
+        ok, why = self.trigger(self.goto_cli, 5.0, GoTo.Request(x=x, y=y, yaw=yaw))
+        if ok:
+            return True, 'planner'
+        pose = self.map_pose()
+        if pose is None:
+            return False, f'planner: {why}; posisi di peta tidak diketahui (map -> base_link)'
+        path = SetPath.Request(waypoints=[Waypoint(x=pose[0], y=pose[1], yaw=pose[2]),
+                                          Waypoint(x=x, y=y, yaw=yaw)],
+                               process=True, source='go_home')
+        ok2, why2 = self.trigger(self.path_cli, 3.0, path)
+        if ok2:
+            ok2, why2 = self.trigger(self.nav_start_cli, 3.0)
+        return ok2, (f'jalur lurus (planner: {why})' if ok2 else f'planner: {why}; jalur: {why2}')
+
+    def home_wait(self, done, failed, timeout, what):
+        """Wait until done() / failed() (after a fresh sample) or cancel / timeout; '' when done."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.home_cancel.is_set():
+                return 'cancelled'
+            if done():
+                return ''
+            why = failed()
+            if why:
+                return why
+            time.sleep(0.2)
+        return f'{what} lebih dari {timeout:.0f} dtk'
+
+    def home_run(self):
+        self.home_phase('navigating', 'ke depan dock')
+        t0, before, seen = time.monotonic(), self.nav_state, [False]
+        ok, how = self.home_drive()
+        if not ok:
+            return self.home_phase('failed', how)
+        self.home_phase('navigating', how)
+        nav = NavigationStatus
+
+        def nav_now(state):
+            # a state left from an earlier run counts only once this run was seen moving
+            fresh = self.nav_t > t0
+            if fresh and self.nav_state in (nav.JOINING, nav.FOLLOWING, nav.APPROACHING):
+                seen[0] = True
+            return fresh and self.nav_state == state and (seen[0] or state != before)
+
+        def nav_failed():
+            if nav_now(nav.FAILED):
+                return f'navigasi gagal: {self.nav_msg}'
+            if seen[0] and nav_now(nav.INACTIVE):
+                return 'navigasi berhenti (stop dari luar?)'
+            return ''
+
+        def nav_done():
+            return nav_now(nav.GOAL_REACHED)
+
+        why = self.home_wait(nav_done, nav_failed, self.home_nav_timeout, 'navigasi')
+        if why:
+            if why != 'cancelled':
+                self.trigger(self.plan_cancel_cli, 2.0)
+                self.trigger(self.nav_stop_cli, 3.0)
+            return self.home_phase('cancelled' if why == 'cancelled' else 'failed', why)
+        self.home_phase('docking', 'mencari tag dan docking')
+        ok, why = self.trigger(self.dock_cli, 5.0)
+        if not ok:
+            return self.home_phase('failed', f'docking: {why}')
+        t1, busy = time.monotonic(), [False]
+
+        def docked():
+            if self.dock_state not in (S.IDLE, S.FAILED, S.DOCKED):
+                busy[0] = True
+            return self.dock_state == S.DOCKED
+
+        def dock_failed():
+            if busy[0] and self.dock_state == S.FAILED:
+                return 'docking gagal (lihat status docking)'
+            if busy[0] and self.dock_state == S.IDLE:
+                return 'docking dibatalkan'
+            return ''
+
+        why = self.home_wait(docked, dock_failed, self.home_dock_timeout, 'docking')
+        if why == 'cancelled':
+            return self.home_phase('cancelled', why)
+        if why:
+            return self.home_phase('failed', why)
+        self.home_phase('docked', f'di dock setelah {time.monotonic() - t1:.0f} dtk docking')
 
     def seated_pose_text(self):
         """The robot sits now: last dockbase pose in vendor baselink, as a seated tag distance.

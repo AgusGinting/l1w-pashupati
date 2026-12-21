@@ -9,7 +9,7 @@ teleop_udp_node:
   ros__parameters:
     docking_ns: l1w/docking  # arc_dock_node (vendor ARC docking)
     token: "change-me" # the same in the handheld
-    robot_commands: [stand_up, crawl, dock_sit, emergency_stop, sdk_control_right] # crawl: the SDK sit_down (a crawl pose); dock_sit: motor stop once still (sits softly)
+    robot_commands: [stand_up, crawl, dock_sit, emergency_stop, sdk_control_right, go_home, go_home_cancel] # crawl: the SDK sit_down (a crawl pose); dock_sit: motor stop once still (sits softly)
 
 # Only started with L1W_DOCK_MODE=sdk and DOCKING=true (pashupati.env); then docking_ns above and
 # in fleet_uplink_node goes back to docking. Values from l1w_arc_dock/config/l1w_docking_sdk.yaml.
@@ -31,6 +31,7 @@ docking_node:
       yaw_tolerance_deg: 2.0
       realign_yaw_deg: 10.0
       taper_distance: 0.5 # realign_* narrow to the settle tolerances over the last 0.5 m
+      start_distance: 0.5 # farther (~1.25 m from the tag): walk in, no centring that backs off
     approach:
       speed: 0.12
       min_speed: 0.03
@@ -45,6 +46,9 @@ docking_node:
       stop_charge: [/l1w/dock_power/off]
       stand: [/l1w/dock_stand] # waits until the dog accepts stand_up after the motor stop (~10 s), then checks it stands
       timeout_sec: 30.0
+    supervision:
+      search_turn_rate: 0.25 # no tag in view: turn in place to find it
+      search_timeout_sec: 30.0
     charge:
       confirm_timeout_sec: 0.0 # DOCKED at once: a hot battery (>45 C) refuses current, the robot stays seated to cool
     undock:

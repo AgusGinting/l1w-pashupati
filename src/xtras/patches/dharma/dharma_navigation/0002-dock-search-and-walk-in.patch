@@ -1,0 +1,110 @@
+diff --git a/dharma_navigation/dharma_navigation/core/config/docking.py b/dharma_navigation/dharma_navigation/core/config/docking.py
+index 039c1e5..f6f4d1a 100644
+--- a/dharma_navigation/dharma_navigation/core/config/docking.py
++++ b/dharma_navigation/dharma_navigation/core/config/docking.py
+@@ -67,6 +67,10 @@ class CenteringConfig:
+     realign_yaw_deg: float = param(
+         8.0, min=0.5, max=60.0, unit='deg', doc='further off the heading: stop and centre'
+     )
++    start_distance: float = param(
++        0.0, min=0.0, max=10.0, unit='m',
++        doc='farther than this from the docked pose: walk in without stopping to centre (0: off)',
++    )  # fmt: skip
+     taper_distance: float = param(
+         0.0, min=0.0, max=5.0, unit='m',
+         doc='realign_* narrow to the settle tolerances over this much of the approach (0: off)',
+@@ -146,6 +150,9 @@ class SupervisionConfig:
+     search_timeout_sec: float = param(
+         5.0, min=0.1, max=600.0, unit='s', doc='no dock tag this long after a start: failed'
+     )
++    search_turn_rate: float = param(
++        0.0, min=0.0, max=1.5, unit='rad/s', doc='turn in place while searching the tag (0: wait)'
++    )
+     lost_timeout_sec: float = param(
+         3.0, min=0.1, max=60.0, unit='s', doc='tag gone this long beyond blind_distance'
+     )
+diff --git a/dharma_navigation/dharma_navigation/core/docking/control.py b/dharma_navigation/dharma_navigation/core/docking/control.py
+index 9677dce..fe2a51a 100644
+--- a/dharma_navigation/dharma_navigation/core/docking/control.py
++++ b/dharma_navigation/dharma_navigation/core/docking/control.py
+@@ -54,10 +54,17 @@ class DockController:
+         """Return True when the robot must stop walking and centre again."""
+         if e.remaining <= self.approach.blind_distance:
+             return False  # too close to see well: go on, the settle check decides
++        if self.walking_in(e):
++            return False  # still far: walk in, centre once within start_distance
+         lateral, yaw = self.realign_limits(e)
+         too_far = self.can_strafe and abs(e.lateral) > lateral
+         return too_far or abs(self.heading_error(e)) > yaw
+ 
++    def walking_in(self, e: DockErrors, margin: float = 0.0) -> bool:
++        """Return True while farther than centering.start_distance (+ margin): walk, no centring."""
++        start = self.centering.start_distance
++        return start > 0.0 and e.remaining > start + margin
++
+     def realign_limits(self, e: DockErrors) -> tuple[float, float]:
+         """Return the (lateral m, yaw rad) limits past which walking stops to centre again."""
+         # centering.taper_distance narrows them from realign_* to the settle tolerances toward
+diff --git a/dharma_navigation/dharma_navigation/core/docking/fsm.py b/dharma_navigation/dharma_navigation/core/docking/fsm.py
+index 9a06170..e5fa449 100644
+--- a/dharma_navigation/dharma_navigation/core/docking/fsm.py
++++ b/dharma_navigation/dharma_navigation/core/docking/fsm.py
+@@ -167,12 +167,18 @@ class Docking(SeatedPhases):
+             self._go(D.CENTERING, 'centring on the dock tag')
+         elif self.clock.elapsed > self.config.supervision.search_timeout_sec:
+             self._attempt_failed(f'dock tag {self.config.tag.frame} not in view')
++        else:
++            rate = min(self.config.supervision.search_turn_rate, self.limits.max_wz)
++            return Command(0.0, 0.0, rate)  # turn in place to bring the tag into view
+         return Command()
+ 
+     def _centering(self, inputs: DockInputs, pose: Pose2D, dt: float) -> Command:
+         if self._tag_lost() or self._timed_out(self.config.centering.timeout_sec, 'centring'):
+             return Command()
+         e = self.errors(pose)
++        if self.controller.walking_in(e, margin=0.05):  # margin: no flip-flop at the boundary
++            self._go(D.APPROACHING, 'walking in toward the dock')
++            return self.controller.walk(e)
+         if self.controller.centered(e):
+             self.centered_for = getattr(self, 'centered_for', 0.0) + dt
+             if self.centered_for >= self.config.centering.hold_sec:
+diff --git a/dharma_navigation/test/unit/test_docking.py b/dharma_navigation/test/unit/test_docking.py
+index 75eafad..055f72b 100644
+--- a/dharma_navigation/test/unit/test_docking.py
++++ b/dharma_navigation/test/unit/test_docking.py
+@@ -209,3 +209,35 @@ def test_config_validation():
+     with pytest.raises(ConfigError, match='realign_lateral'):
+         build(DockingConfig, bad)
+     assert tag_matrix(TAG).shape == (4, 4)
++
++
++def test_search_turns_until_the_tag_is_in_view():
++    """Facing away from the dock, a search turn finds the tag and docks; without it: failed."""
++    sup = replace(CFG.supervision, search_turn_rate=0.3, search_timeout_sec=30.0)
++    config = replace(CFG, supervision=sup)
++    rig = DockRig(Pose2D(1.5, 0.1, math.radians(150.0)), config)
++    rig.charging_after = 0.0
++    rig.docking.dock()
++    decision = rig.run(150.0, until=docked)
++    assert decision.report.state is D.DOCKED, decision.report.message
++    assert rig.states()[:2] == [D.SEARCHING, D.CENTERING] and at_goal(rig, config)
++    still = DockRig(Pose2D(1.5, 0.1, math.radians(150.0)))  # default: waits, never turns
++    still.docking.dock()
++    still.run(4.0)
++    assert all(c.wz == 0.0 for c in still.commands if c is not None)
++
++
++def test_far_away_walks_in_without_centring_first():
++    """Beyond centering.start_distance the robot walks in (never backward), centring only after."""
++    cen = replace(CFG.centering, start_distance=0.5)
++    config = replace(CFG, centering=cen)
++    goal = goal_pose(config)
++    rig = DockRig(Pose2D(goal.x - 1.0, 0.25, math.radians(12.0)), config)
++    rig.charging_after = 0.0
++    rig.docking.dock()
++    decision = rig.run(120.0, until=docked)
++    assert decision.report.state is D.DOCKED, decision.report.message
++    far = [d for d in rig.decisions if d.report.errors.remaining > cen.start_distance + 0.05]
++    assert len(far) > 20  # walking toward the dock the whole time, never centring there
++    assert all(d.command.vx > 0.0 for d in far[1:] if d.command is not None)
++    assert all(d.report.state is not D.CENTERING for d in far[1:])
