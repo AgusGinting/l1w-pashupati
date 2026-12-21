@@ -34,6 +34,7 @@ from pashupati_fleet.core.spool import Spool
 from pashupati_fleet.core.switches import SWITCHES, live_parameters
 from pashupati_fleet.utils.connection import NetraLink
 from pashupati_fleet.utils.telemetry import FleetTelemetry
+from pashupati_fleet.utils.tf_reader import TfReader
 
 # NETRA command -> std_srvs/Trigger service of the stack
 TRIGGERS = {
@@ -78,6 +79,7 @@ class FleetUplinkNode(DharmaNode):
         self.telemetry = FleetTelemetry(
             self, cfg.health_diagnostics_topic, cfg.driver_diagnostics_topic
         )
+        self.tf_reader = TfReader(self)  # not self.tf: /tf read per lookup, not per message
         sub = self.create_subscription
         sub(PoseArray, 'perception/people', self.on_people, 10)
         sub(String, 'route/saved', self.on_route_saved, EVENTS)
@@ -102,6 +104,7 @@ class FleetUplinkNode(DharmaNode):
         """Stop the worker threads."""
         self.link.stop()
         self.io.shutdown(wait=False)
+        self.tf_reader.destroy()
         return super().destroy_node()
 
     # ---------------------------------------------------------------- state
@@ -112,7 +115,7 @@ class FleetUplinkNode(DharmaNode):
     def pose(self):
         """Return {x, y, yaw} in the map frame, or None."""
         frames = self.robot.frames
-        found = self.tf.lookup(frames.map, frames.base)
+        found = self.tf_reader.lookup(frames.map, frames.base)
         if found is None:
             return None
         m = found.matrix
