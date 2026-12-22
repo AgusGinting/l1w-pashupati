@@ -14,11 +14,12 @@ MAX_DESCRIPTION = 200  # 12 of them stay well inside num_ctx with the image
 # What each category means to the model; a category not listed here is sent by its name.
 CATEGORY_HINTS = {
     'trash': (
-        'any loose item lying on the floor that should not be there, such as wrappers, '
-        'packaging, paper, bottles, cans, food, snack bags, plastic bags or litter'
+        'litter or any loose item dropped or scattered on the floor that should not be there, such as '
+        'wrappers, packaging, paper, cups, bottles, cans, food, tissues, cigarette butts or bin bags, '
+        'even when people are near'
     ),
     'spill': 'liquid, a wet patch or a puddle on the floor',
-    'stain': 'a dry dirty mark or smear on the floor',
+    'stain': 'a flat dry dirty mark or smear on the floor surface',
     'floor_damage': 'a crack, a hole, or a broken or loose tile in the floor',
     'fallen_person': 'a person lying or collapsed on the floor',
 }
@@ -65,17 +66,21 @@ def build_prompt(
 ) -> str:
     """Return the prompt listing every category plus 'none'."""
     lines = [f'- {c}: {describe_category(c, hints or {})}' for c in categories]
-    lines.append('- none: the floor is clean with nothing lying on it')
+    lines.append('- none: the floor is clean, or only has people, their bags or luggage, animals, '
+                 'furniture, signs, plants or displays on it')
     ignore = (
         'furniture, shelves and walls'
         if 'fallen_person' in categories
         else ('furniture, shelves, walls and people')
     )
+    marks = ' or '.join(f'{c}s' for c in ('spill', 'stain') if c in categories)
     prompt = (
         'You are inspecting the floor of a public building for cleanliness. '
         'Classify the floor as exactly one of these types:\n'
         + '\n'.join(lines)
         + f'\nIgnore {ignore}. Only the floor matters.'
+        + (f' Reflections, shadows, tile joints and floor patterns are not {marks}.'
+           if marks else '')
     )
     if not use_schema:
         return prompt + (
