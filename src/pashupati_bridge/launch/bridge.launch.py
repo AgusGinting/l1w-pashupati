@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import os
+
 from launch import LaunchDescription
 from launch.actions import OpaqueFunction
 from pashupati_utils.utils import launch as pl
@@ -51,11 +53,15 @@ def nodes(context):
         remaps = [(n, f'{topics}/{n}') for n in ('image_raw', 'image_raw/compressed',
                                                  'camera_info')]  # fmt: skip
         values = pl.overrides(arg, url=arg('camera_url'))
-        out.append(node('rtsp_camera_node', 'rtsp_camera', files, values, remaps, arg))
+        # Only the image publishers: the profile's large segment costs RAM in every process
+        profile = os.environ.get('IMAGE_DDS_PROFILE', '').strip()
+        env = {'FASTRTPS_DEFAULT_PROFILES_FILE': profile} if profile else None
+        out.append(node('rtsp_camera_node', 'rtsp_camera', files, values, remaps, arg, env))
     return out
 
 
-def node(executable: str, name: str, files: list, values: dict, remaps: list, arg):
+def node(executable: str, name: str, files: list, values: dict, remaps: list, arg,
+         env: dict | None = None):  # fmt: skip
     return dl.node(
         package=PACKAGE,
         executable=executable,
@@ -63,6 +69,7 @@ def node(executable: str, name: str, files: list, values: dict, remaps: list, ar
         output='screen',
         parameters=[*files, *dl.node_overrides(name, values)],
         remappings=remaps,
+        additional_env=env,
         ros_arguments=pl.ros_arguments(arg),
         respawn=True,
         respawn_delay=3.0,

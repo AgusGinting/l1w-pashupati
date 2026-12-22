@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Fast DDS profile of the stack (FASTRTPS_DEFAULT_PROFILES_FILE in pashupati.env).
+  Fast DDS profile of the image publishers (IMAGE_DDS_PROFILE in pashupati.env).
   A 1280x720 bgr8 image is 2.7 MB: Fast DDS's default shared-memory segment of 512 KB holds a
   fifth of one, so the publisher reuses buffers before a busy reader has read them and the
   best-effort readers (image_throttle -> apriltag) get almost no complete frames. 32 MB keeps
-  about ten frames in flight; tmpfs pages are only used once written.
+  about ten frames in flight. Every process that loads this allocates the 32 MB at start, so
+  the launch files give it to rtsp_camera and apriltag_throttle only.
   UDP stays on 127.0.0.1, as ROS_LOCALHOST_ONLY=1 (which still adds its own transports after
   these). With ROS_LOCALHOST_ONLY=0, remove the interfaceWhiteList too.
 -->

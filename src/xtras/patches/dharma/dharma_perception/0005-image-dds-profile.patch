@@ -1,0 +1,56 @@
+diff --git a/launch/perception.launch.py b/launch/perception.launch.py
+index 865ec36..faba4ea 100644
+--- a/launch/perception.launch.py
++++ b/launch/perception.launch.py
+@@ -16,6 +16,8 @@ PACKAGE = 'dharma_perception'
+ DETECTORS = ('apriltag', 'aruco')
+ TAG_IMAGE = 'perception/apriltag/image_rect'
+ TAG_INFO = 'perception/apriltag/camera_info'
++# Fast DDS profile for the image publisher only: its large segment costs RAM in every process
++IMAGE_DDS_PROFILE = 'IMAGE_DDS_PROFILE'
+ 
+ 
+ def _parameter_files(context) -> list:
+@@ -53,6 +55,12 @@ def _node(name: str, executable: str, params, log: list, package: str = PACKAGE,
+     )
+ 
+ 
++def _image_env() -> dict | None:
++    """Return the environment that gives a node the image profile (None: DDS defaults)."""
++    profile = os.environ.get(IMAGE_DDS_PROFILE, '').strip()
++    return {'FASTRTPS_DEFAULT_PROFILES_FILE': profile} if profile else None
++
++
+ def _nodes(context):
+     files = _parameter_files(context)
+     overrides = _overrides(context)
+@@ -84,6 +92,7 @@ def _nodes(context):
+                 ('out/image', TAG_IMAGE),
+                 ('out/camera_info', TAG_INFO),
+             ],
++            additional_env=_image_env(),
+             condition=IfCondition(LaunchConfiguration('fiducials')),
+         ),
+         _node(
+diff --git a/test/ros/test_launch.py b/test/ros/test_launch.py
+index c1a22e1..6b39cc4 100644
+--- a/test/ros/test_launch.py
++++ b/test/ros/test_launch.py
+@@ -88,6 +88,17 @@ def test_empty_arguments_never_override(launch, tmp_path):
+     assert effective(action, 'lidar_sector_node', ('use_sim_time',)) == {'use_sim_time': True}
+ 
+ 
++def test_only_the_image_publisher_gets_the_dds_profile(launch, monkeypatch):
++    """The profile's segment is allocated in every process that loads it."""
++    monkeypatch.delenv('IMAGE_DDS_PROFILE', raising=False)
++    assert not any(a.additional_env for a in nodes(launch).values())
++    monkeypatch.setenv('IMAGE_DDS_PROFILE', '/etc/x.xml')
++    given = {n: a.additional_env for n, a in nodes(launch).items() if a.additional_env}
++    assert list(given) == ['apriltag_throttle']
++    env = [tuple(s[0].text for s in pair) for pair in given['apriltag_throttle']]
++    assert env == [('FASTRTPS_DEFAULT_PROFILES_FILE', '/etc/x.xml')]
++
++
+ def test_arguments_of_the_launch_contract(launch):
+     names = {a.name for a in launch.generate_launch_description().get_launch_arguments()}
+     assert {'params_file', 'robot_params', 'use_sim_time', 'log_level'} <= names

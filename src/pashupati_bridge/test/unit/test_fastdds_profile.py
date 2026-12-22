@@ -39,7 +39,8 @@ def test_udp_stays_on_localhost_and_the_profile_is_used():
 
 
 def test_robot_env_points_at_the_profile():
-    """The robot's env file loads the profile and keeps ROS on this computer."""
+    """The image publishers get the profile, not the whole stack (32 MB of RAM per process)."""
     env = (DEPLOY / 'pashupati.env').read_text()
-    assert 'FASTRTPS_DEFAULT_PROFILES_FILE=/etc/pashupati/fastdds.xml\n' in env
+    assert '\nIMAGE_DDS_PROFILE=/etc/pashupati/fastdds.xml\n' in env
+    assert '\nFASTRTPS_DEFAULT_PROFILES_FILE=' not in env
     assert 'ROS_LOCALHOST_ONLY=1\n' in env

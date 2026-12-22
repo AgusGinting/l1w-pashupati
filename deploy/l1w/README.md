@@ -36,10 +36,11 @@ sudo systemctl start pashupati
 
 - The camera stream on the motion computer asks for a login on every protocol (RTSP, WebRTC, HLS).
 - `rtsp_camera.max_fps: 20` gives about 15 fps: the node drops frames that arrive early.
-- `fastdds.xml` (`FASTRTPS_DEFAULT_PROFILES_FILE`) gives Fast DDS a 32 MB shared-memory segment.
+- `fastdds.xml` (`IMAGE_DDS_PROFILE`) gives Fast DDS a 32 MB shared-memory segment.
   With the default 512 KB a 1280x720 image (2.7 MB) is overwritten before the readers have it:
   `/front_camera/image_raw` arrived at 0-1 Hz of 5 and the tag detector got no image at all.
-  The publishers need it (rtsp_camera, apriltag_throttle); readers without it get every frame.
+  Only the publishers get it (rtsp_camera, apriltag_throttle): readers without it get every
+  frame, and each process that loads it allocates the 32 MB at start.
 - `video_stream_node.max_width: 640`: the handheld's WebRTC video at 640x360, 800 kbps.
 - `PEOPLE` and `INSPECTION` are off until `scripts/setup.sh install people_model ollama`.
 - The user `robot` needs numpy 1.x (`pip3 install --user numpy==1.21.6`): the system's numpy 2.2.6
