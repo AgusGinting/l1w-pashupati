@@ -175,7 +175,7 @@ lidar_sector_node:
       near: 0.1
       far: 1.0
       half_width: 0.25
-      height_max: 0.3 # the dock base is below; a leg or anything taller in the box still counts
+      height_max: 0.4 # 0.3 let a point over the dock base stop the robot 4 cm short on outdoor paving; taller still counts
 
 video_stream_node: # the handheld WebRTC video
   ros__parameters:
