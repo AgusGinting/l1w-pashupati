@@ -97,6 +97,10 @@ obstacle_avoidance_node:
     vfh:
       min_gap_width_deg: 10.0
 
+apriltag_throttle:
+  ros__parameters:
+    rate_hz: 0.0 # every image: rtsp_camera.max_fps limits already, a second 5 Hz limit dropped 1 in 12
+
 apriltag:
   ros__parameters:
     detector:
