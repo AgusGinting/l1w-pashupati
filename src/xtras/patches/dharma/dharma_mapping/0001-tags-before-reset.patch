@@ -1,0 +1,39 @@
+diff --git a/dharma_mapping/site_manager_node.py b/dharma_mapping/site_manager_node.py
+index ed31e42..ef1e8e2 100644
+--- a/dharma_mapping/site_manager_node.py
++++ b/dharma_mapping/site_manager_node.py
+@@ -110,16 +110,17 @@ class SiteManagerNode(MappingServices, DharmaNode):
+             self.remember(site)
+         if site != self.frame_site:
+             self.frame_site = ''
++        self.message = f'loading {site}'
++        ok, message = self.hand_tags(create=False)
++        if not ok:
++            notes.append(f'tags not loaded yet: {message}')
++        # after the tags: a tag in view localizes at once, and must not use the old site's pose
+         if reset_localization and changed:
+             result = self.caller.call(self.clients_['reset'], Trigger.Request())
+             if result.ok:
+                 self.loc = Localization()  # the latched status follows a moment later
+             else:
+                 notes.append(f'localization not reset: {result.message}')
+-        self.message = f'loading {site}'
+-        ok, message = self.hand_tags(create=False)
+-        if not ok:
+-            notes.append(f'tags not loaded yet: {message}')
+         self.publish_site()
+         return notes
+ 
+diff --git a/test/ros/test_site_manager_node.py b/test/ros/test_site_manager_node.py
+index b86190a..44cf632 100644
+--- a/test/ros/test_site_manager_node.py
++++ b/test/ros/test_site_manager_node.py
+@@ -286,6 +286,8 @@ def test_site_load_switches_and_resets_localization(make_rig):
+     assert rig.robot.names().count('reset') == 2
+     tags = [c for c in rig.robot.calls if c[0] == 'load_tags']
+     assert tags[-1][1] == os.path.join(rig.sites, 'hall', 'tags.json') and not tags[-1][2]
++    names = rig.robot.names()  # new tags first: a tag in view localizes right after the reset
++    assert names[-1] == 'reset' and names[-2] == 'load_tags'
+     for bad in ('../hall', 'missing', ''):
+         assert not rig.call(LoadSite, 'site/load', LoadSite.Request(site=bad)).success
+     for bad in ('../hall', 'Hall', ''):

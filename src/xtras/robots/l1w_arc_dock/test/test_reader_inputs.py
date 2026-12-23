@@ -253,6 +253,22 @@ def test_record_tags_says_when_the_dock_tag_is_not_in_view(rig):
     assert not node.tag_needed
 
 
+def test_record_tags_says_when_the_dock_tag_is_already_saved(rig, tmp_path):
+    node, helper = rig
+    BRIDGE['now'].tag = True
+    node.sites_dir, node.site = str(tmp_path), 'luar_1'
+    (tmp_path / 'luar_1').mkdir()
+    (tmp_path / 'luar_1' / 'tags.json').write_text(json.dumps({'charging_dock': {'x': 1.3}}))
+
+    def serve(_req, res):
+        res.success, res.message = False, 'no tag recorded'
+        return res
+
+    helper.create_service(Trigger, '/localization/record_tags', serve)
+    res = call(node, helper, '/l1w/record_tags')
+    assert not res.success and 'sudah tersimpan di situs luar_1' in res.message
+
+
 def test_the_way_home_ends_in_front_of_the_recorded_tag(rig, tmp_path):
     node, _ = rig
     node.sites_dir, node.site = str(tmp_path), 'luar_1'

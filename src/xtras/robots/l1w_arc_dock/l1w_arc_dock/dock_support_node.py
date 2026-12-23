@@ -856,8 +856,18 @@ class DockSupportNode(Node):
         if not res.success and not seen:
             res.message = ('tag dock tidak terlihat: hadapkan robot ke tag, jarak sekitar 1 m '
                            f'({res.message})')
+        elif not res.success and name == 'record_tags' and self.tag_saved():
+            res.message = (f'tag dock sudah tersimpan di situs {self.site}, tidak perlu direkam '
+                           f'ulang ({res.message})')
         self.get_logger().info(f'{name}: {res.message}')
         return res
+
+    def tag_saved(self):
+        """Whether the active site already has its dock tag."""
+        try:
+            return bool(dock_tag(self.sites_dir, self.site, self.tag_frame))
+        except ValueError:
+            return False
 
     def srv_power_off(self, req, res):
         ok, why = self.run_power('power_off', 'off')

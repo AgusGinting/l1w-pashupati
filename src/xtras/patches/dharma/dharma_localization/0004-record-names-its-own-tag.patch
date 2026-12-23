@@ -1,0 +1,49 @@
+diff --git a/dharma_localization/core/localizer.py b/dharma_localization/core/localizer.py
+index 5030e70..38dec56 100644
+--- a/dharma_localization/core/localizer.py
++++ b/dharma_localization/core/localizer.py
+@@ -62,6 +62,7 @@ class Localizer:
+         self.last_fused: dict[str, float] = {}
+         self.session: RecordSession | None = None
+         self.session_epoch = 0
++        self.session_skipped: tuple[str, ...] = ()
+         self.epoch = 0
+         self.message = 'not localized'
+ 
+@@ -154,6 +155,7 @@ class Localizer:
+         end = now + self.tag_config.record_duration_sec
+         self.session = RecordSession(allowed, end, record_limits(self.tag_config))
+         self.session_epoch = self.epoch
++        self.session_skipped = tuple(f for f in frames if f not in allowed)
+         return ''
+ 
+     def record_sample(
+@@ -180,6 +182,7 @@ class Localizer:
+         if self.epoch != self.session_epoch or not self.estimator.localized:
+             return False, 'localization changed while recording, nothing saved'
+         good, lines = session.result()
++        lines += [f'{f}: not recorded, localized from this tag' for f in self.session_skipped]
+         if not good:
+             return False, 'no tag recorded: ' + '; '.join(lines)
+         if not path:
+diff --git a/test/unit/test_localizer.py b/test/unit/test_localizer.py
+index 23212b1..5970b7b 100644
+--- a/test/unit/test_localizer.py
++++ b/test/unit/test_localizer.py
+@@ -135,6 +135,16 @@ def test_record_session_writes_the_tag_and_survives_a_corrupt_file(tmp_path):
+     assert np.allclose(loc.tags['base_map'], MAP_TAG, atol=1e-6)
+ 
+ 
++def test_record_names_the_tag_the_localization_comes_from(tmp_path):
++    loc = localizer()
++    loc.track(Pose2D(), 0.0)
++    m = loc.measure_tag('base_map', BASE_CAM, cam_tag_seen_from(Pose2D()), 0.0)
++    loc.on_tag(m, Pose2D(), 0.0)
++    assert loc.start_record(('base_map', 'charging_dock'), 0.0) == ''
++    ok, message = loc.finish_record(str(tmp_path / 't.json'))
++    assert not ok and 'base_map: not recorded, localized from this tag' in message
++
++
+ def test_record_discarded_when_localization_changes_meanwhile(tmp_path):
+     loc = localizer(record_min_samples=1)
+     loc.track(Pose2D(), 0.0)
