@@ -1,0 +1,72 @@
+diff --git a/README.md b/README.md
+index b614840..22c9589 100644
+--- a/README.md
++++ b/README.md
+@@ -121,6 +121,7 @@ lists these parameters, typed and checked (`console.py`, entry point `dharma.con
+ | `hold_sec`                                                                          | `5.0`                       | a jump or restart stays LOST this long [s]                   |
+ | `max_z_drift_m`                                                                     | `0.5`                       | \|z\| above this is DEGRADED (flat floor); 0: off [m]        |
+ | `restart.gap_sec`                                                                   | `2.0`                       | a message gap this long followed by the origin [s]           |
++| `restart.back_sec`                                                                  | `1.0`                       | stamps further back are a restart, less is ignored [s]       |
+ | `restart.origin_radius_m`                                                           | `0.05`                      | a fresh estimator starts this close to the origin [m]        |
+ | `restart.origin_yaw_deg`                                                            | `1.0`                       | and with this little yaw [deg]                               |
+ | `jump.speed_factor`                                                                 | `3.0`                       | a step faster than this times the robot speed limit …        |
+diff --git a/dharma_odometry/core/config.py b/dharma_odometry/core/config.py
+index ace3214..b58507f 100644
+--- a/dharma_odometry/core/config.py
++++ b/dharma_odometry/core/config.py
+@@ -37,6 +37,9 @@ class RestartConfig:
+     gap_sec: float = param(
+         2.0, min=0.1, max=60.0, unit='s', doc='a message gap this long followed by the origin'
+     )
++    back_sec: float = param(
++        1.0, min=0.0, max=60.0, unit='s', doc='stamps going back more than this are a restart'
++    )
+     origin_radius_m: float = param(
+         0.05, min=0.0, max=1.0, unit='m', doc='a fresh estimator starts this close to the origin'
+     )
+diff --git a/dharma_odometry/core/monitor.py b/dharma_odometry/core/monitor.py
+index 26f090d..5f3568f 100644
+--- a/dharma_odometry/core/monitor.py
++++ b/dharma_odometry/core/monitor.py
+@@ -79,6 +79,9 @@ class OdometryMonitor:
+         prev = self.last
+         if prev is not None and pose.stamp == prev.stamp:
+             return None  # the same pose again (republished)
++        if prev is not None and 0.0 < prev.stamp - pose.stamp <= self.config.restart.back_sec:
++            self.last_rx = now
++            return None  # a short LiDAR frame under CPU load ends a few ms early: no restart
+         self.last_rx, self.last = now, pose
+         if prev is None:
+             self._track(now, pose)
+diff --git a/test/unit/test_monitor.py b/test/unit/test_monitor.py
+index 741c4e7..97e392f 100644
+--- a/test/unit/test_monitor.py
++++ b/test/unit/test_monitor.py
+@@ -174,3 +174,27 @@ def test_reconfigure_applies_new_thresholds():
+     sim = Sim()
+     sim.monitor.configure(MonitorConfig(max_z_drift_m=0.1), MAX_SPEED)
+     assert sim.run(0.5, z=0.2).state is OdometryState.DEGRADED
++
++
++def test_a_stamp_a_few_ms_back_is_no_restart():
++    """On the L1W a cut LiDAR frame ended a few ms early: the map pose was thrown away for it."""
++    sim = Sim()
++    sim.run(3.0, dx=0.03)
++    assert sim.odom(dt=-0.004).state is OdometryState.OK
++    assert sim.run(1.0, dx=0.03).state is OdometryState.OK
++    assert not sim.events
++
++
++def test_a_stamp_far_back_is_a_restart():
++    sim = Sim()
++    sim.run(3.0, dx=0.03)
++    sim.odom(dt=-1.5)
++    assert [e.kind for e in sim.events] == [EventKind.RESTART]
++
++
++def test_a_respawn_after_an_ignored_stamp_is_still_a_restart():
++    sim = Sim()
++    sim.run(3.0, dx=0.03)
++    sim.odom(dt=-0.004)
++    sim.odom(x=0.0, dt=5.0)
++    assert [e.kind for e in sim.events] == [EventKind.RESTART]
