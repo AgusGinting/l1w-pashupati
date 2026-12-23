@@ -10,6 +10,7 @@ import pytest
 rclpy = pytest.importorskip('rclpy')
 from geometry_msgs.msg import TransformStamped  # noqa: E402
 from nav_msgs.msg import Odometry  # noqa: E402
+from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from std_srvs.srv import Trigger  # noqa: E402
 from tf2_msgs.msg import TFMessage  # noqa: E402
@@ -27,6 +28,7 @@ class FakeBridge:
         self.sock.bind(('127.0.0.1', 0))
         self.sock.settimeout(0.2)
         self.port, self.power, self.perception = self.sock.getsockname()[1], 'off', []
+        self.tag = False                                  # the dock tag is in view
         threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
@@ -38,8 +40,12 @@ class FakeBridge:
             req = json.loads(data)
             if req['cmd'] == 'perception':
                 self.perception.append(req['on'])
-            self.sock.sendto(json.dumps({'ok': True, 'seq': req['seq'], 'online': True,
-                                         'power': self.power, 'perception': None}).encode(), addr)
+            on = bool(self.perception) and self.perception[-1]
+            per = {'on': on, 'fresh': True, 'stamp_ns': time.time_ns(), 'pose': {
+                'x': 0.78, 'y': 0.0, 'z': -0.14, 'qx': 0.0, 'qy': 0.0, 'qz': 0.0, 'qw': 1.0}}
+            self.sock.sendto(json.dumps({
+                'ok': True, 'seq': req['seq'], 'online': True, 'power': self.power,
+                'perception': per if on and self.tag else None}).encode(), addr)
 
 
 @pytest.fixture
@@ -193,3 +199,65 @@ def test_sit_without_odom_times_out_and_stops(rig):
     res, waited = sit(node)
     assert res.success and 'tidak diam' in res.message
     assert 3.9 <= waited < 6.0                            # still_timeout 4 s (WSL under load)
+
+
+def call(node, helper, service):
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    executor.add_node(helper)
+    client = helper.create_client(Trigger, service)
+    try:
+        end = time.monotonic() + 5.0
+        while not client.service_is_ready() and time.monotonic() < end:
+            executor.spin_once(timeout_sec=0.1)
+        future = client.call_async(Trigger.Request())
+        executor.spin_until_future_complete(future, timeout_sec=15.0)
+        return future.result()
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize('name, service', [('record_tags', '/localization/record_tags'),
+                                           ('localize', '/localization/start')])
+def test_a_tag_service_runs_with_perception_on_then_off(rig, name, service):
+    node, helper = rig
+    bridge, during = BRIDGE['now'], []
+    bridge.tag = True
+
+    def serve(_req, res):
+        during.append((bridge.perception[-1], node.last_pose is not None))
+        res.success, res.message = True, 'saved'
+        return res
+
+    helper.create_service(Trigger, service, serve)
+    res = call(node, helper, f'/l1w/{name}')
+    assert res.success and res.message == 'saved'
+    assert during == [(True, True)]
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end and bridge.perception[-1]:
+        time.sleep(0.05)
+    assert bridge.perception[-1] is False
+
+
+def test_record_tags_says_when_the_dock_tag_is_not_in_view(rig):
+    node, helper = rig
+    node.tag_wait = 1.0
+
+    def serve(_req, res):
+        res.success, res.message = False, 'no tag recorded'
+        return res
+
+    helper.create_service(Trigger, '/localization/record_tags', serve)
+    res = call(node, helper, '/l1w/record_tags')
+    assert not res.success and 'tidak terlihat' in res.message and 'no tag recorded' in res.message
+    assert not node.tag_needed
+
+
+def test_the_way_home_ends_in_front_of_the_recorded_tag(rig, tmp_path):
+    node, _ = rig
+    node.sites_dir, node.site = str(tmp_path), 'luar_1'
+    assert node.predock_pose() == [-0.55, 0.0, 0.0]       # no tag yet: as configured
+    (tmp_path / 'luar_1').mkdir()
+    (tmp_path / 'luar_1' / 'tags.json').write_text(json.dumps({'charging_dock': {
+        'x': 1.346, 'y': -0.089, 'z': 0.105, 'qx': 0.5, 'qy': -0.5, 'qz': -0.5, 'qw': 0.5}}))
+    assert node.predock_pose() == pytest.approx((0.071, -0.089, 0.0), abs=1e-6)

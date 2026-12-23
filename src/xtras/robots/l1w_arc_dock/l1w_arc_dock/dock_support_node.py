@@ -6,12 +6,15 @@ This node supplies the two L1W-specific pieces, through arc_bridge (UDP JSON on 
 because the vendor stack lives on another RMW and domain):
 
   tag TF   front_camera_optical_frame -> arc_dockbase -> charging_dock, from the vendor's
-           calibrated AprilTag pose (perception is switched on only while docking needs it)
+           calibrated AprilTag pose (perception is switched on only while docking, recording
+           the tag or localizing from it needs it)
   hooks    /l1w/dock_power/on|off (std_srvs/Trigger) -> arc_platform powers the dock
+  tags     /l1w/record_tags, /l1w/localize: localization's services with perception on meanwhile
 
 It never commands motion or control right, and sends ARC nothing but perception and power.
 """
 import collections
+from functools import partial
 import json
 import math
 import socket
@@ -179,6 +182,8 @@ class DockSupportNode(Node):
         self.dock_state = S.IDLE
         self.power = 'off'
         self.want_perception = False
+        self.tag_needed = False       # record_tags / localize running
+        self.tag_wait = float(p('tag_wait', 6.0).value)  # s until the first pose of the dock tag
         self.sent_perception, self.sent_at = None, 0.0
         self.last_charge = None
         self.last_stamp_ns = None
@@ -224,6 +229,9 @@ class DockSupportNode(Node):
         # go home: planner go_to (or a straight path when the site has no map) to the pre-dock
         # pose in front of the tag, then docking (which turns to find the tag if needed)
         self.predock = [float(v) for v in p('predock', [-0.55, 0.0, 0.0]).value]  # map x y yaw
+        # the site's dock tag, once recorded, says where that is: not every map starts seated
+        self.predock_default = self.predock
+        self.predock_distance = float(p('predock_distance', 1.275).value)
         self.home_nav_timeout = float(p('home_nav_timeout', 180.0).value)
         self.home_dock_timeout = float(p('home_dock_timeout', 240.0).value)
         self.home_thread, self.home_cancel = None, threading.Event()
@@ -266,6 +274,11 @@ class DockSupportNode(Node):
         listen(LocalizationStatus, '/localization/status', self.on_localization, LATCHED)
         self.create_service(Trigger, f'{robot_ns}/localize_dock', self.srv_localize_dock,
                             callback_group=cb)
+        for name, service in (('record_tags', '/localization/record_tags'),
+                              ('localize', '/localization/start')):
+            cli = self.create_client(Trigger, service, callback_group=cb)
+            self.create_service(Trigger, f'{robot_ns}/{name}',
+                                partial(self.srv_with_tag, name, cli), callback_group=cb)
         self.tick_period, self.stopping = 1.0 / rate, threading.Event()
         self.inputs_thread = threading.Thread(target=self.spin_inputs, daemon=True)
         self.tick_thread = threading.Thread(target=self.tick_loop, daemon=True)
@@ -580,14 +593,15 @@ class DockSupportNode(Node):
             self.update_perception()
 
     def update_perception(self):
-        """Docking states, or the last metres home (caller holds self.lock).
+        """Docking states, a tag service, or the last metres home (caller holds self.lock).
 
         Walking home, the dock tag TF turns the lidar dock mask (and tag localization) on, so the
         dock base does not stop the robot in the protective field (09:15 go_home); only within
         home_perception_range since the vendor apriltag costs 30-67 % of a core."""
         home = (getattr(self, 'home_now', '') == 'navigating'
                 and self.nav_left <= self.home_perception_range)
-        self.want_perception = self.dock_state in self.perception_states or home
+        self.want_perception = (self.dock_state in self.perception_states or home
+                                or self.tag_needed)
 
     def home_phase(self, phase, message):
         with self.lock:
@@ -680,7 +694,17 @@ class DockSupportNode(Node):
             time.sleep(0.2)
         return f'{what} lebih dari {timeout:.0f} dtk'
 
+    def predock_pose(self):
+        """Map (x, y, yaw) in front of the site's dock tag; the configured one without a tag."""
+        try:
+            return seated_pose(dock_tag(self.sites_dir, self.site, self.tag_frame),
+                               self.predock_distance)
+        except ValueError as e:
+            self.get_logger().warning(f'go_home: titik depan dock dari setelan ({e})')
+            return self.predock_default
+
     def home_run(self):
+        self.predock = self.predock_pose()
         with self.lock:
             self.nav_left = float('inf')   # forget the last run's remaining until a fresh status
         self.home_phase('navigating', 'ke depan dock')
@@ -808,6 +832,31 @@ class DockSupportNode(Node):
         else:
             res.success, res.message = False, 'robot tidak duduk di dock (dock belum menyala)'
         self.get_logger().info(f'localize_dock: {res.message}')
+        return res
+
+    def srv_with_tag(self, name, cli, _req, res):
+        """Localization's service while the vendor tag reader runs (off otherwise: CPU)."""
+        with self.lock:
+            if self.tag_needed:
+                res.success, res.message = False, 'masih membaca tag, tunggu sebentar'
+                return res
+            self.tag_needed, start = True, time.monotonic()
+            self.update_perception()
+        try:
+            seen = False
+            while not seen and time.monotonic() < start + self.tag_wait:
+                time.sleep(0.1)
+                seen = self.last_pose is not None and self.last_pose[1] > start
+            time.sleep(0.5 if seen else 0.0)              # its TF reaches localization
+            res.success, res.message = self.trigger(cli, 8.0)  # record_tags takes 2 s
+        finally:
+            with self.lock:
+                self.tag_needed = False
+                self.update_perception()
+        if not res.success and not seen:
+            res.message = ('tag dock tidak terlihat: hadapkan robot ke tag, jarak sekitar 1 m '
+                           f'({res.message})')
+        self.get_logger().info(f'{name}: {res.message}')
         return res
 
     def srv_power_off(self, req, res):

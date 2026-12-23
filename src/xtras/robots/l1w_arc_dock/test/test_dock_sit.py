@@ -136,6 +136,7 @@ class HomeDog:
         self.map_pose = lambda: (2.0, 1.0, 0.5)
         self.home_arrive = 0.6
         self.near_predock = lambda: self.N.near_predock(self)
+        self.predock_pose = lambda: self.predock
         self.home_drive = lambda: self.N.home_drive(self)
         self.home_wait = lambda *a: self.N.home_wait(self, *a)
         self.home_phase = lambda phase, msg: self.phases.append(phase)
@@ -203,7 +204,7 @@ def test_perception_on_only_for_the_last_metres_home():
     from l1w_arc_dock.dock_support_node import DockSupportNode as N
     pub = NS(published=[], publish=lambda m: pub.published.append(m.data))
     node = NS(lock=threading.Lock(), dock_state=0, perception_states={1, 2, 3}, home_pub=pub,
-              nav_left=12.0, home_perception_range=3.0,
+              nav_left=12.0, home_perception_range=3.0, tag_needed=False,
               get_logger=lambda: NS(info=lambda *_: None, error=lambda *_: None))
     node.update_perception = lambda: N.update_perception(node)
     N.home_phase(node, 'navigating', 'planner')
